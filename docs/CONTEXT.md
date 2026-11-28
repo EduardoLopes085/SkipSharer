@@ -7,3 +7,7 @@ A CI compartilha a verificação local de `just check` e ativa os gates de Rust 
 O primeiro membro do workspace é `skipsharer-core` em `crates/core/`. A biblioteca modela o estado de disponibilidade do item e deixa a revalidação no disco para a camada de acesso a arquivos.
 
 No Windows, `ShareablePath` verifica o tipo e o destino canônico no próprio handle usado para leitura. `skipsharer-server` oferece biblioteca e ciclo de vida locais e expõe apenas pareamento, listagem e download por HTTP.
+
+`src-tauri/` conecta a biblioteca e o servidor ao desktop por IPC. O servidor incorpora os recursos locais de `web/`. A biblioteca desta primeira versão vive na memória do processo.
+
+O desktop guarda apenas a opção visual de tema no armazenamento local do WebView. A opção Sistema acompanha o esquema de cores do Windows.

@@ -1,0 +1,73 @@
+:root,
+.theme-sample {
+  color-scheme: light dark;
+  --canvas: light-dark(#f7f8fb, #151820);
+  --paper: light-dark(#ffffff, #1e222d);
+  --sidebar: light-dark(#eef1f7, #191d27);
+  --ink: light-dark(#17263c, #edf1fa);
+  --quiet: light-dark(#4b5c75, #aebbd0);
+  --accent: light-dark(#244eb0, #9bb8ff);
+  --on-accent: light-dark(#ffffff, #152544);
+  --link: light-dark(#193f94, #adc6ff);
+  --focus: light-dark(#315cc7, #a8c1ff);
+  --danger: light-dark(#912f43, #ffb0bd);
+  --success: light-dark(#235b48, #91dfbd);
+  --line: color-mix(in srgb, var(--quiet) 17%, var(--paper));
+  --control-border: color-mix(in srgb, var(--quiet) 69%, var(--paper));
+  --panel: color-mix(in srgb, var(--accent) 9%, var(--paper));
+  --selection: color-mix(in srgb, var(--accent) 16%, var(--paper));
+  --success-bg: color-mix(in srgb, var(--success) 12%, var(--paper));
+  --danger-bg: color-mix(in srgb, var(--danger) 10%, var(--paper));
+}
+
+:root[data-theme="light"],
+[data-palette="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"],
+[data-palette="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="ocean"],
+[data-palette="ocean"] {
+  color-scheme: dark;
+  --canvas: #0e202c;
+  --paper: #142c3b;
+  --sidebar: #102632;
+  --ink: #e6f7fc;
+  --quiet: #aac8d6;
+  --accent: #6cdae9;
+  --on-accent: #10303b;
+  --link: #91e6ef;
+  --focus: #7ee3ed;
+}
+
+:root[data-theme="forest"],
+[data-palette="forest"] {
+  color-scheme: light;
+  --canvas: #f3f7f2;
+  --paper: #fdfefb;
+  --sidebar: #e7f0e7;
+  --ink: #193326;
+  --quiet: #475f50;
+  --accent: #286346;
+  --on-accent: #ffffff;
+  --link: #20593d;
+  --focus: #34764f;
+}
+
+:root[data-theme="plum"],
+[data-palette="plum"] {
+  color-scheme: dark;
+  --canvas: #211826;
+  --paper: #2b2133;
+  --sidebar: #261c2d;
+  --ink: #faeffe;
+  --quiet: #ccb9d5;
+  --accent: #e1aaf3;
+  --on-accent: #33193d;
+  --link: #edc0fa;
+  --focus: #e8b7fa;
+}

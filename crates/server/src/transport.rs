@@ -37,6 +37,7 @@ const PEER_CONNECTIONS: usize = 6;
 const DOWNLOADS: usize = 8;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// A running read-only HTTP server owned by the desktop process.
 pub struct LanServer {
@@ -78,7 +79,7 @@ impl LanServer {
         if !can_bind(address) {
             return Err(ServerError::InvalidBindAddress);
         }
-        let listener = TcpListener::bind(address)
+        let listener = bind_listener(address)
             .await
             .map_err(|error| ServerError::Bind(error.kind()))?;
         Self::spawn(library, listener, private_peer)
@@ -114,11 +115,16 @@ impl LanServer {
         self.address
     }
 
+    /// Reports whether the listener task is still running.
+    pub fn is_running(&self) -> bool {
+        !self.task.is_finished()
+    }
+
     /// Generates a new two-minute, single-use pairing URL for the desktop to display.
     /// # Errors
     /// Returns an error when the server or its credential store is unavailable.
     pub fn pairing_link(&self) -> Result<String, ServerError> {
-        if self.task.is_finished() {
+        if !self.is_running() {
             return Err(ServerError::Unavailable);
         }
         let token = self.access.invite().ok_or(ServerError::Unavailable)?;
@@ -144,6 +150,19 @@ impl LanServer {
             .await
             .map_err(|_| ServerError::Unavailable)?
             .map_err(|_| ServerError::Unavailable)
+    }
+}
+
+async fn bind_listener(mut address: SocketAddr) -> io::Result<TcpListener> {
+    match TcpListener::bind(address).await {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            let Some(port) = address.port().checked_add(1) else {
+                return Err(error);
+            };
+            address.set_port(port);
+            TcpListener::bind(address).await
+        }
+        other => other,
     }
 }
 
@@ -194,7 +213,14 @@ async fn run_listener(
     }
 
     drop(listener);
-    connections.shutdown().await;
+    if time::timeout(SHUTDOWN_GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        connections.shutdown().await;
+    }
     Ok(())
 }
 
@@ -298,6 +324,25 @@ mod tests {
         let server = LanServer::spawn(library.clone(), listener, Some)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
+        let page = request(address, "GET", "/", &host).await?;
+        assert_eq!(
+            header(&page, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(
+            header(&page, "content-security-policy")
+                .is_some_and(|value| value.contains("frame-ancestors 'none'"))
+        );
+        assert!(page.contains("Arquivos compartilhados"));
+        assert!(!page.contains(&item.name));
+        for (path, mime) in [
+            ("/assets/mobile.css", "text/css; charset=utf-8"),
+            ("/assets/mobile.js", "text/javascript; charset=utf-8"),
+        ] {
+            let asset = request(address, "GET", path, &host).await?;
+            assert_eq!(header(&asset, "content-type"), Some(mime));
+            assert_eq!(header(&asset, "x-content-type-options"), Some("nosniff"));
+        }
         let denied = request(address, "GET", "/api/files", &host).await?;
         assert!(denied.starts_with("HTTP/1.1 401"));
         assert_eq!(header(&denied, "cache-control"), Some("no-store"));
@@ -355,6 +400,20 @@ mod tests {
                 .is_some_and(|header| header.starts_with("attachment;"))
         );
         assert!(download.ends_with("\r\n\r\narquivo de teste"));
+
+        assert!(library.set_shared(item.id, false)?);
+        assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
+        assert!(
+            request(address, "GET", "/api/files", &headers)
+                .await?
+                .ends_with("\r\n\r\n[]")
+        );
+        assert!(
+            request(address, "GET", &target, &headers)
+                .await?
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(library.set_shared(item.id, true)?);
 
         fs::remove_file(&file)?;
         assert!(

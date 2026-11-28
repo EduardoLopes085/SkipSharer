@@ -34,6 +34,16 @@ struct Entry {
     path: ShareablePath,
     key: String,
     status: ShareStatus,
+    shared: bool,
+}
+
+/// Library state rendered by the local desktop, including paused or missing items.
+#[derive(Serialize)]
+pub struct LocalItem {
+    #[serde(flatten)]
+    item: SharedItem,
+    shared: bool,
+    available: bool,
 }
 
 /// The local library, retained across LAN server restarts within the same process.
@@ -101,6 +111,7 @@ impl Library {
             path,
             key,
             status: ShareStatus::Active,
+            shared: true,
         });
         Ok(item)
     }
@@ -123,9 +134,37 @@ impl Library {
             .entries()?
             .iter()
             .rev()
-            .filter(|entry| entry.status.is_eligible_for_listing())
+            .filter(|entry| entry.shared && entry.status.is_eligible_for_listing())
             .map(|entry| entry.item.clone())
             .collect())
+    }
+
+    /// Returns every entry for local administration.
+    /// # Errors
+    /// Returns an error if the library is unavailable.
+    pub fn list_local(&self) -> Result<Vec<LocalItem>, LibraryError> {
+        Ok(self
+            .entries()?
+            .iter()
+            .rev()
+            .map(|entry| LocalItem {
+                item: entry.item.clone(),
+                shared: entry.shared,
+                available: entry.status.is_eligible_for_listing(),
+            })
+            .collect())
+    }
+
+    /// Pauses or resumes sharing an existing entry without changing its identity.
+    /// # Errors
+    /// Returns an error if the library is unavailable.
+    pub fn set_shared(&self, id: Uuid, shared: bool) -> Result<bool, LibraryError> {
+        let mut entries = self.entries()?;
+        let Some(entry) = entries.iter_mut().find(|entry| entry.item.id == id) else {
+            return Ok(false);
+        };
+        entry.shared = shared;
+        Ok(true)
     }
 
     pub(crate) async fn open(
@@ -135,14 +174,17 @@ impl Library {
         let path = self
             .entries()?
             .iter()
-            .find(|entry| entry.item.id == id)
+            .find(|entry| entry.item.id == id && entry.shared)
             .map(|entry| entry.path.clone());
         let Some(path) = path else { return Ok(None) };
         let result = tokio::task::spawn_blocking(move || path.open())
             .await
             .map_err(|_| LibraryError::Unavailable)?;
         let mut entries = self.entries()?;
-        let Some(entry) = entries.iter_mut().find(|entry| entry.item.id == id) else {
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.item.id == id && entry.shared)
+        else {
             return Ok(None);
         };
         match result {

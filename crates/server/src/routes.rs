@@ -11,7 +11,7 @@ use axum::{
     extract::{Extension, Path, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::get,
 };
 use hyper::body::Frame;
@@ -45,6 +45,8 @@ pub(crate) struct Peer(pub(crate) IpAddr);
 pub(crate) fn router(state: HttpState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/assets/mobile.css", get(mobile_style))
+        .route("/assets/mobile.js", get(mobile_script))
         .route("/pair/{token}", get(pair))
         .route("/api/files", get(list))
         .route("/download/{id}", get(download))
@@ -106,8 +108,22 @@ async fn guard(
     response
 }
 
-async fn index() -> &'static str {
-    "SkipSharer. O servidor de arquivos está ativo."
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../../../web/index.html"))
+}
+
+async fn mobile_style() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../../../web/assets/mobile.css"),
+    )
+}
+
+async fn mobile_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../../../web/assets/mobile.js"),
+    )
 }
 
 async fn pair(

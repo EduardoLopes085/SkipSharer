@@ -9,5 +9,5 @@ mod routes;
 mod sessions;
 mod transport;
 
-pub use library::{Library, LibraryError, SharedItem};
+pub use library::{Library, LibraryError, LocalItem, SharedItem};
 pub use transport::{LanServer, ServerError};

@@ -1,7 +1,10 @@
-use std::{net::{IpAddr, SocketAddr}, sync::{Mutex, MutexGuard}};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Mutex, MutexGuard},
+};
 
 use serde::Serialize;
-use skipsharer_server::{LanServer, Library, SharedItem};
+use skipsharer_server::{LanServer, Library, LocalItem};
 use tauri::{
     AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
@@ -22,17 +25,27 @@ struct Desktop {
 
 impl Default for Desktop {
     fn default() -> Self {
-        Self { library: Library::default(), server: Mutex::new(None), lifecycle: Semaphore::new(1) }
+        Self {
+            library: Library::default(),
+            server: Mutex::new(None),
+            lifecycle: Semaphore::new(1),
+        }
     }
 }
 
 impl Desktop {
     fn server(&self) -> Result<MutexGuard<'_, Option<LanServer>>, String> {
-        self.server.lock().map_err(|_| SERVER_UNAVAILABLE.to_owned())
+        self.server
+            .lock()
+            .map_err(|_| SERVER_UNAVAILABLE.to_owned())
     }
 
     async fn stop(&self) -> Result<(), String> {
-        let _lifecycle = self.lifecycle.acquire().await.map_err(|_| SERVER_UNAVAILABLE.to_owned())?;
+        let _lifecycle = self
+            .lifecycle
+            .acquire()
+            .await
+            .map_err(|_| SERVER_UNAVAILABLE.to_owned())?;
         let server = self.server()?.take();
         if let Some(server) = server {
             server.stop().await.map_err(|error| error.to_string())?;
@@ -43,7 +56,7 @@ impl Desktop {
 
 #[derive(Serialize)]
 struct Snapshot {
-    items: Vec<SharedItem>,
+    items: Vec<LocalItem>,
     address: Option<String>,
 }
 
@@ -56,24 +69,44 @@ struct Selection {
 #[tauri::command]
 fn snapshot(desktop: State<'_, Desktop>) -> Result<Snapshot, String> {
     Ok(Snapshot {
-        items: desktop.library.list().map_err(|error| error.to_string())?,
-        address: desktop.server()?.as_ref().map(|server| server.address().to_string()),
+        items: desktop
+            .library
+            .list_local()
+            .map_err(|error| error.to_string())?,
+        address: desktop
+            .server()?
+            .as_ref()
+            .filter(|server| server.is_running())
+            .map(|server| server.address().to_string()),
     })
 }
 
 #[tauri::command]
-async fn choose_files(app: AppHandle, desktop: State<'_, Desktop>) -> Result<Selection, String> {
+async fn choose_files(app: AppHandle) -> Result<Selection, String> {
+    let desktop = app.state::<Desktop>();
     let (send, receive) = oneshot::channel();
     app.dialog().file().pick_files(move |files| {
         drop(send.send(files));
     });
-    let files = receive.await.map_err(|_| "Não foi possível abrir o seletor de arquivos.")?.unwrap_or_default();
-    let mut result = Selection { selected: files.len(), errors: Vec::new() };
+    let files = receive
+        .await
+        .map_err(|_| "Não foi possível abrir o seletor de arquivos.")?
+        .unwrap_or_default();
+    let mut result = Selection {
+        selected: files.len(),
+        errors: Vec::new(),
+    };
     for file in files {
-        let path = match file.into_path().ok().and_then(|path| path.into_os_string().into_string().ok()) {
+        let path = match file
+            .into_path()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+        {
             Some(path) => path,
             None => {
-                result.errors.push("O caminho do arquivo não é compatível.".to_owned());
+                result
+                    .errors
+                    .push("O caminho do arquivo não é compatível.".to_owned());
                 continue;
             }
         };
@@ -87,41 +120,85 @@ async fn choose_files(app: AppHandle, desktop: State<'_, Desktop>) -> Result<Sel
 #[tauri::command]
 fn remove_file(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
     let id = Uuid::parse_str(&id).map_err(|_| "Identificador de arquivo inválido.")?;
-    desktop.library.remove(id).map_err(|error| error.to_string())?;
+    desktop
+        .library
+        .remove(id)
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
-async fn start_server(desktop: State<'_, Desktop>, ip: String, port: u16) -> Result<(), String> {
-    let ip = ip.trim().parse::<IpAddr>().map_err(|_| "Informe o endereço IP privado deste PC.")?;
-    if port == 0 { return Err("Informe uma porta entre 1 e 65535.".to_owned()); }
-    let _lifecycle = desktop.lifecycle.acquire().await.map_err(|_| SERVER_UNAVAILABLE.to_owned())?;
-    if desktop.server()?.is_some() {
+fn set_shared(desktop: State<'_, Desktop>, id: String, shared: bool) -> Result<(), String> {
+    let id = Uuid::parse_str(&id).map_err(|_| "Identificador de arquivo inválido.")?;
+    if !desktop
+        .library
+        .set_shared(id, shared)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Arquivo indisponível na biblioteca.".to_owned());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_server(app: AppHandle, ip: String, port: u16) -> Result<(), String> {
+    let desktop = app.state::<Desktop>();
+    let ip = ip
+        .trim()
+        .parse::<IpAddr>()
+        .map_err(|_| "Informe o endereço IP privado deste PC.")?;
+    if port == 0 {
+        return Err("Informe uma porta entre 1 e 65535.".to_owned());
+    }
+    let _lifecycle = desktop
+        .lifecycle
+        .acquire()
+        .await
+        .map_err(|_| SERVER_UNAVAILABLE.to_owned())?;
+    if desktop
+        .server()?
+        .as_ref()
+        .is_some_and(LanServer::is_running)
+    {
         return Err("Pause o compartilhamento antes de trocar o endereço.".to_owned());
     }
-    let server = LanServer::start(desktop.library.clone(), SocketAddr::new(ip, port)).await.map_err(|error| error.to_string())?;
+    let server = LanServer::start(desktop.library.clone(), SocketAddr::new(ip, port))
+        .await
+        .map_err(|error| error.to_string())?;
     *desktop.server()? = Some(server);
     Ok(())
 }
 
 #[tauri::command]
-async fn stop_server(desktop: State<'_, Desktop>) -> Result<(), String> { desktop.stop().await }
+async fn stop_server(app: AppHandle) -> Result<(), String> {
+    app.state::<Desktop>().stop().await
+}
 
 #[tauri::command]
 fn pairing_link(desktop: State<'_, Desktop>) -> Result<String, String> {
-    desktop.server()?.as_ref().ok_or("Inicie o compartilhamento primeiro.")?
-        .pairing_link().map_err(|error| error.to_string())
+    desktop
+        .server()?
+        .as_ref()
+        .ok_or("Inicie o compartilhamento primeiro.")?
+        .pairing_link()
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn revoke_devices(desktop: State<'_, Desktop>) -> Result<(), String> {
-    desktop.server()?.as_ref().ok_or("O compartilhamento está pausado.")?
-        .revoke_devices().map_err(|error| error.to_string())
+    desktop
+        .server()?
+        .as_ref()
+        .ok_or("O compartilhamento está pausado.")?
+        .revoke_devices()
+        .map_err(|error| error.to_string())
 }
 
 fn show_window(app: &AppHandle, settings: bool) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(WINDOW) {
-        if settings { window.eval("window.location.hash = 'configuracoes'")?; }
+        if settings {
+            window.eval("window.location.hash = 'configuracoes'")?;
+        }
         window.unminimize()?;
         window.show()?;
         return window.set_focus();
@@ -130,9 +207,15 @@ fn show_window(app: &AppHandle, settings: bool) -> tauri::Result<()> {
         .title("SkipSharer")
         .inner_size(1060.0, 720.0)
         .min_inner_size(620.0, 540.0)
-        .on_navigation(|url| url.scheme() == "http" && url.host_str() == Some("tauri.localhost") && url.port().is_none());
+        .on_navigation(|url| {
+            url.scheme() == "http"
+                && url.host_str() == Some("tauri.localhost")
+                && url.port().is_none()
+        });
     if settings {
-        window.initialization_script("window.location.hash = 'configuracoes'").build()?;
+        window
+            .initialization_script("window.location.hash = 'configuracoes'")
+            .build()?;
     } else {
         window.build()?;
     }
@@ -140,14 +223,20 @@ fn show_window(app: &AppHandle, settings: bool) -> tauri::Result<()> {
 }
 
 fn report<T, E>(result: Result<T, E>) {
-    if result.is_err() { eprintln!("Não foi possível concluir a ação do desktop."); }
+    if result.is_err() {
+        eprintln!("Não foi possível concluir a ação do desktop.");
+    }
 }
 
 fn finish(app: &AppHandle, restart: bool) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         report(app.state::<Desktop>().stop().await);
-        if restart { app.request_restart(); } else { app.exit(0); }
+        if restart {
+            app.request_restart();
+        } else {
+            app.exit(0);
+        }
     });
 }
 
@@ -155,16 +244,33 @@ pub(crate) fn run() -> tauri::Result<()> {
     let app = tauri::Builder::default()
         .manage(Desktop::default())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![snapshot, choose_files, remove_file, start_server, stop_server, pairing_link, revoke_devices])
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            choose_files,
+            remove_file,
+            set_shared,
+            start_server,
+            stop_server,
+            pairing_link,
+            revoke_devices
+        ])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
-            let pause = MenuItem::with_id(app, "pause", "Pausar compartilhamento", true, None::<&str>)?;
+            let pause =
+                MenuItem::with_id(app, "pause", "Pausar compartilhamento", true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Configurações", true, None::<&str>)?;
             let restart = MenuItem::with_id(app, "restart", "Reiniciar", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "exit", "Encerrar", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &pause, &settings, &restart, &exit])?;
-            let icon = app.default_window_icon().ok_or("Ícone da bandeja indisponível.")?.clone();
-            TrayIconBuilder::new().icon(icon).tooltip("SkipSharer").menu(&menu).show_menu_on_left_click(false)
+            let icon = app
+                .default_window_icon()
+                .ok_or("Ícone da bandeja indisponível.")?
+                .clone();
+            TrayIconBuilder::new()
+                .icon(icon)
+                .tooltip("SkipSharer")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => report(show_window(app, false)),
                     "settings" => report(show_window(app, true)),
@@ -173,7 +279,11 @@ pub(crate) fn run() -> tauri::Result<()> {
                         tauri::async_runtime::spawn(async move {
                             report(app.state::<Desktop>().stop().await);
                             if let Some(window) = app.get_webview_window(WINDOW) {
-                                report(window.eval("window.dispatchEvent(new Event('skipsharer-refresh'))"));
+                                report(
+                                    window.eval(
+                                        "window.dispatchEvent(new Event('skipsharer-refresh'))",
+                                    ),
+                                );
                             }
                         });
                     }
@@ -182,7 +292,12 @@ pub(crate) fn run() -> tauri::Result<()> {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
                         report(show_window(tray.app_handle(), false));
                     }
                 })
@@ -198,7 +313,12 @@ pub(crate) fn run() -> tauri::Result<()> {
         })
         .build(tauri::generate_context!())?;
     app.run(|_, event| {
-        if let RunEvent::ExitRequested { code: None, api, .. } = event { api.prevent_exit(); }
+        if let RunEvent::ExitRequested {
+            code: None, api, ..
+        } = event
+        {
+            api.prevent_exit();
+        }
     });
     Ok(())
 }
