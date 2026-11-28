@@ -1,24 +1,20 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::Path,
 };
 
-use axum::{Json, body::to_bytes, response::IntoResponse};
 use serde::Serialize;
 
-pub(crate) async fn json_bytes(value: impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
-    let response = Json(value).into_response();
-    if !response.status().is_success() {
+pub(crate) fn json_bytes(value: impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&value)?;
+    if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "state serialization failed",
+            "state file too large",
         ));
     }
-    let bytes = to_bytes(response.into_body(), limit)
-        .await
-        .map_err(io::Error::other)?;
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
@@ -41,18 +37,9 @@ pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
-    let random = crate::sessions::random_token()
-        .ok_or_else(|| io::Error::other("temporary file entropy"))?;
-    let temporary = parent.join(format!(".write-{}", crate::sessions::encode(&random)));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        drop(fs::remove_file(temporary));
-    }
-    result
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }

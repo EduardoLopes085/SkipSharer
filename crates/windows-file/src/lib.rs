@@ -4,10 +4,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod credentials;
-mod thumbnails;
 
-pub use credentials::{hash_pairing_token, protect_user_data, unprotect_user_data};
-pub use thumbnails::{MAX_THUMBNAIL_INPUT, thumbnail_png};
+pub use credentials::{protect_user_data, unprotect_user_data};
 
 use std::{
     ffi::OsString, fs::File, io, os::windows::ffi::OsStringExt, os::windows::io::AsRawHandle,

@@ -10,6 +10,6 @@ No Windows, `ShareablePath` verifica o tipo e o destino canônico no próprio ha
 
 O PIN e o link de pareamento resgatam o mesmo convite. O envio secreto usa um cookie separado e fica fora da biblioteca.
 
-`src-tauri/` conecta a biblioteca e o servidor ao desktop por IPC. O servidor incorpora os recursos locais de `web/`. A biblioteca desta primeira versão vive na memória do processo.
+`src-tauri/` conecta a biblioteca e o servidor ao desktop por IPC. O catálogo e os verificadores de pareamento são salvos separadamente no perfil Windows. O servidor incorpora os recursos locais de `web/`.
 
 O desktop guarda apenas a opção visual de tema no armazenamento local do WebView. A opção Sistema acompanha o esquema de cores do Windows.

@@ -1,4 +1,5 @@
 use std::{
+    fs::{self, File, OpenOptions},
     net::{IpAddr, SocketAddr},
     sync::{Mutex, MutexGuard, OnceLock},
 };
@@ -26,6 +27,7 @@ struct Desktop {
 struct LocalState {
     library: Library,
     devices: Devices,
+    lock: Mutex<Option<File>>,
 }
 
 impl Default for Desktop {
@@ -203,7 +205,8 @@ fn cancel_secret(desktop: State<'_, Desktop>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn remove_file(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
+async fn remove_file(app: AppHandle, id: String) -> Result<(), String> {
+    let desktop = app.state::<Desktop>();
     let id = Uuid::parse_str(&id).map_err(|_| "Identificador de arquivo inválido.")?;
     desktop
         .local()?
@@ -215,7 +218,8 @@ async fn remove_file(desktop: State<'_, Desktop>, id: String) -> Result<(), Stri
 }
 
 #[tauri::command]
-async fn set_shared(desktop: State<'_, Desktop>, id: String, shared: bool) -> Result<(), String> {
+async fn set_shared(app: AppHandle, id: String, shared: bool) -> Result<(), String> {
+    let desktop = app.state::<Desktop>();
     let id = Uuid::parse_str(&id).map_err(|_| "Identificador de arquivo inválido.")?;
     if !desktop
         .local()?
@@ -319,12 +323,28 @@ fn load_local_state(app: AppHandle) {
                 .path()
                 .app_local_data_dir()
                 .map_err(|_| "Não foi possível localizar os dados do SkipSharer.".to_owned())?;
+            fs::create_dir_all(&directory)
+                .map_err(|_| "Não foi possível preparar os dados do SkipSharer.".to_owned())?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(directory.join("state.lock"))
+                .map_err(|_| "Não foi possível abrir os dados do SkipSharer.".to_owned())?;
+            lock.try_lock().map_err(|_| {
+                "Outra instância do SkipSharer está usando os dados deste perfil.".to_owned()
+            })?;
             let library =
                 Library::load(directory.join("history.json")).map_err(|error| error.to_string())?;
             let devices = Devices::load(directory.join("devices.dat")).map_err(|_| {
                 "Não foi possível ler os pareamentos salvos neste perfil do Windows.".to_owned()
             })?;
-            Ok(LocalState { library, devices })
+            Ok(LocalState {
+                library,
+                devices,
+                lock: Mutex::new(Some(lock)),
+            })
         })();
         let _ = app.state::<Desktop>().data.set(loaded);
         if let Some(window) = app.get_webview_window(WINDOW) {
@@ -370,7 +390,14 @@ fn report<T, E>(result: Result<T, E>) {
 fn finish(app: &AppHandle, restart: bool) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        report(app.state::<Desktop>().stop().await);
+        let desktop = app.state::<Desktop>();
+        report(desktop.stop().await);
+        if let Ok(local) = desktop.local() {
+            local.library.flush().await;
+            if let Ok(mut lock) = local.lock.lock() {
+                drop(lock.take());
+            }
+        }
         if restart {
             app.request_restart();
         } else {

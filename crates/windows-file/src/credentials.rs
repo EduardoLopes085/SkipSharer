@@ -3,34 +3,9 @@ use std::{io, ptr, slice};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{
-        BCRYPT_SHA256_ALG_HANDLE, BCryptHash, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
-        CryptProtectData, CryptUnprotectData,
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
 };
-
-/// Computes the SHA-256 verifier of a 32-byte pairing token.
-/// # Errors
-/// Returns an error if Windows CNG cannot hash the token.
-pub fn hash_pairing_token(token: &[u8; 32]) -> io::Result<[u8; 32]> {
-    let mut verifier = [0; 32];
-    // SAFETY: The SHA-256 pseudo-handle is managed by Windows. The input and
-    // output have exactly 32 bytes and remain live throughout this call.
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            ptr::null(),
-            0,
-            token.as_ptr(),
-            32,
-            verifier.as_mut_ptr(),
-            32,
-        )
-    };
-    if status < 0 {
-        return Err(io::Error::other("Windows could not hash the pairing token"));
-    }
-    Ok(verifier)
-}
 
 /// Seals bytes for the current Windows user through DPAPI.
 /// # Errors

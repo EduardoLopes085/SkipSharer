@@ -232,7 +232,7 @@ li + li {
   border-radius: 7px;
   background: #edf2fc;
   color: var(--blue-dark);
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   font-weight: 700;
 }
 .preview img {

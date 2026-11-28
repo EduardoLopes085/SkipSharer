@@ -4,7 +4,7 @@
 
 [Rodar no Windows](#rodar-no-windows) · [Primeiro uso](#primeiro-uso) · [Solucionar problemas](#solucionar-problemas) · [Desenvolvimento](#desenvolvimento)
 
-> **Versão de desenvolvimento.** O caminho abaixo compila o aplicativo a partir do código-fonte. A biblioteca fica em memória durante a execução, e a retomada de downloads ainda está em desenvolvimento.
+> **Versão de desenvolvimento.** O caminho abaixo compila o aplicativo a partir do código-fonte.
 
 ![Janela do SkipSharer no Windows com a biblioteca, a ação Adicionar arquivos e o painel Conectar celular.](docs/images/skipsharer-desktop.png)
 
@@ -51,10 +51,10 @@ O primeiro comando instala as dependências da interface a partir do lockfile. O
 
 ## Primeiro uso
 
-1. **Escolha os arquivos.** Na **Biblioteca**, clique em **Adicionar arquivos**. Você pode selecionar vários de uma vez ou acrescentar mais depois. Os novos arquivos aparecem nos navegadores que já foram pareados. **Remover** tira o item da biblioteca e preserva o arquivo no disco.
-2. **Ative a rede local.** Conecte o PC e o celular à mesma rede. Em **Configurações**, confira o IPv4 preenchido automaticamente e a porta padrão `8787`. Você pode editar os dois antes de clicar em **Iniciar compartilhamento**. Se o IP ficar vazio, clique em **Detectar IP** ou consulte o **Endereço IPv4** do adaptador em uso com `ipconfig`.
-3. **Pareie cada aparelho.** No painel **Parear aparelho**, clique em **Gerar código**. Abra o endereço exibido no navegador do outro aparelho e digite o código de seis dígitos em até **2 minutos**. Cada código vale uma vez. Gere outro para cada navegador novo. **Usar o link de pareamento** oferece um atalho para copiar e enviar.
-4. **Baixe ou pause arquivos.** Os aparelhos pareados podem baixar arquivos ao mesmo tempo. Clique em **Pausar** na linha de um arquivo para ocultá-lo da lista e bloquear novos downloads dele. **Retomar** o disponibiliza de novo. A página aberta atualiza a lista automaticamente.
+1. **Escolha os arquivos.** Na **Biblioteca**, clique em **Adicionar arquivos**. Você pode selecionar vários de uma vez ou acrescentar mais depois. A lista e o estado de publicação são salvos a cada alteração. **Remover** tira o item da biblioteca e preserva o arquivo no disco.
+2. **Ative a rede local.** Conecte o PC e o outro aparelho à mesma rede. **Iniciar pareamento**, na Biblioteca, detecta o IPv4 e usa a porta padrão `8787`. Em **Configurações → Rede local** você pode alterar o endereço e a porta antes de iniciar.
+3. **Pareie cada navegador no primeiro acesso.** Abra o endereço do PC e clique em **Iniciar pareamento** no navegador. Digite o PIN exibido no PC. O indicador circular mostra a troca automática a cada dois minutos, e um PIN usado é substituído. O navegador continua pareado após reiniciar o app se usar o mesmo endereço e conservar o cookie. O pareamento pode ser revogado e expira em até um ano.
+4. **Baixe ou pause arquivos.** A biblioteca no navegador mostra tipo, tamanho e miniaturas de imagens JPEG, PNG e WebP elegíveis. Clique em **Pausar** na linha de um arquivo para ocultá-lo e bloquear novos downloads dele. **Retomar** publica o item de novo.
 
 Para enviar um arquivo a um único destinatário, escolha **Envio secreto** na Biblioteca e envie o **Link exclusivo**. O primeiro navegador a abrir o link ganha acesso ao download. O arquivo fica fora da biblioteca. Você pode cancelar o envio no PC. O convite expira em até dez minutos.
 
@@ -77,7 +77,7 @@ Fechar a janela mantém o servidor na bandeja. Clique no ícone para reabrir a B
 | Diretório | Responsabilidade |
 | --- | --- |
 | [`crates/core/`](crates/core/) | Regras de disponibilidade e validação de arquivos. |
-| [`crates/server/`](crates/server/) | Biblioteca em memória, pareamento e servidor HTTP da LAN com axum e Tokio. |
+| [`crates/server/`](crates/server/) | Catálogo persistente, pareamento, miniaturas e servidor HTTP da LAN com axum e Tokio. |
 | [`crates/windows-file/`](crates/windows-file/) | Consulta ao destino real de um arquivo pelo handle no Windows. |
 | [`src-tauri/`](src-tauri/) | Janela, bandeja e comunicação local entre a interface e o Rust por IPC. |
 | [`ui/`](ui/) | Interface desktop com React, TypeScript e Vite. |
@@ -99,6 +99,6 @@ cargo run --locked -p skipsharer-core --bin skipsharer-inspect -- (Resolve-Path 
 
 ## Segurança e contribuição
 
-O tráfego entre o PC e o navegador usa **HTTP sem criptografia**. Use redes locais confiáveis e envie códigos e links exclusivos somente aos destinatários. A administração de arquivos fica no desktop, e o navegador pareado recebe somente os dados necessários para listar e baixar. [Política de segurança e reporte privado](SECURITY.md)
+O tráfego entre o PC e o navegador usa **HTTP sem criptografia**. O app guarda somente verificadores das credenciais, protegidos pelo perfil Windows. Quem conseguir interceptar a rede ainda pode copiar um cookie em trânsito. Use redes locais confiáveis e envie códigos e links exclusivos somente aos destinatários. [Política de segurança e reporte privado](SECURITY.md)
 
 Leia as orientações antes de abrir um pull request. O escopo, o design e o processo de distribuição têm documentação própria. A licença do SkipSharer segue em aberto em O-004. [Como contribuir](CONTRIBUTING.md) · [Especificação do produto](FEATURES.md) · [Design](DESIGN.md) · [CI/CD](docs/CI-CD.md) · [Decisões do projeto](DECISIONS.md#em-aberto-decidir-antes-de-implementar-o-item-indicado)

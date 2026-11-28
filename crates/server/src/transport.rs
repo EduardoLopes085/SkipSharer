@@ -130,6 +130,7 @@ impl LanServer {
             library,
             access: Arc::clone(&access),
             downloads: Arc::new(Semaphore::new(DOWNLOADS)),
+            thumbnails: Arc::default(),
         });
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(run_listener(listener, router, stopped, peer_policy));
@@ -406,6 +407,16 @@ mod tests {
         path: &str,
         headers: &str,
     ) -> io::Result<String> {
+        String::from_utf8(request_bytes(address, method, path, headers).await?)
+            .map_err(io::Error::other)
+    }
+
+    async fn request_bytes(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+    ) -> io::Result<Vec<u8>> {
         time::timeout(Duration::from_secs(3), async {
             let mut socket = TcpStream::connect(address).await?;
             socket
@@ -413,7 +424,7 @@ mod tests {
                 .await?;
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await?;
-            String::from_utf8(response).map_err(io::Error::other)
+            Ok(response)
         })
         .await?
     }
@@ -704,6 +715,123 @@ mod tests {
         assert!(TcpStream::connect(address).await.is_err());
         fs::remove_file(file)?;
         fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_and_pairing_survive_restart_and_thumbnails_are_private()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let history = directory.path().join("history.json");
+        let devices_path = directory.path().join("devices.dat");
+        let picture = directory.path().join("photo.webp");
+        let paused = directory.path().join("paused.png");
+        let missing = directory.path().join("missing.jpg");
+        let invalid = directory.path().join("invalid.png");
+        let secret = directory.path().join("secret.txt");
+        let pixels = image::RgbImage::from_pixel(640, 320, image::Rgb([36, 78, 176]));
+        pixels.save(&picture)?;
+        pixels.save(&paused)?;
+        pixels.save(&missing)?;
+        fs::write(&invalid, b"not an image")?;
+        fs::write(&secret, b"private")?;
+        let path_text = |path: std::path::PathBuf| -> Result<String, Box<dyn Error>> {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "invalid fixture path".into())
+        };
+
+        let library = Library::load(history.clone())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = LanServer::spawn(
+            library.clone(),
+            Devices::load(devices_path.clone())?,
+            listener,
+            Some,
+        )?;
+        let inputs = [picture, paused, missing.clone(), invalid]
+            .into_iter()
+            .map(path_text)
+            .collect::<Result<_, _>>()?;
+        let items = library
+            .add_files(inputs)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let [picture, paused, missing_item, invalid] = items.as_slice() else {
+            return Err("fixture registration failed".into());
+        };
+        assert!(library.set_shared(paused.id, false).await?);
+        library.create_secret(path_text(secret)?).await?;
+
+        let address = server.address();
+        let host = format!("Host: {address}\r\n");
+        let pin = server.pairing_invite()?.pin;
+        let response = request(
+            address,
+            "GET",
+            "/pair",
+            &format!("{host}X-SkipSharer-PIN: {pin}\r\n"),
+        )
+        .await?;
+        let cookie = header(&response, "set-cookie")
+            .and_then(|value| value.split_once(';'))
+            .ok_or("no cookie")?
+            .0
+            .to_owned();
+        server.stop().await?;
+        fs::remove_file(&missing)?;
+
+        let library = Library::load(history)?;
+        assert_eq!(library.list_local()?.len(), 4);
+        let listener = TcpListener::bind(address).await?;
+        let server = LanServer::spawn(
+            library,
+            Devices::load(devices_path.clone())?,
+            listener,
+            Some,
+        )?;
+        assert!(server.secret_invite()?.is_none());
+        let paired = format!("{host}Cookie: {cookie}\r\n");
+        let listing = request(address, "GET", "/api/files", &paired).await?;
+        assert!(listing.starts_with("HTTP/1.1 200"));
+        assert!(listing.contains(&picture.id.to_string()) && listing.contains("\"thumb\":true"));
+        assert!(!listing.contains(&paused.id.to_string()));
+        assert!(!listing.contains(&missing_item.id.to_string()));
+        let thumbnail = format!("/thumb/{}", picture.id);
+        assert!(
+            request(address, "GET", &thumbnail, &host)
+                .await?
+                .starts_with("HTTP/1.1 401")
+        );
+        let bytes = request_bytes(address, "GET", &thumbnail, &paired).await?;
+        let separator = bytes
+            .windows(4)
+            .position(|slice| slice == b"\r\n\r\n")
+            .ok_or("invalid response")?;
+        let (head, body) = bytes
+            .split_at_checked(separator + 4)
+            .ok_or("invalid response")?;
+        assert_eq!(
+            header(std::str::from_utf8(head)?, "content-type"),
+            Some("image/png")
+        );
+        let preview = image::load_from_memory_with_format(body, image::ImageFormat::Png)?;
+        assert_eq!((preview.width(), preview.height()), (256, 128));
+        for item in [paused, missing_item, invalid] {
+            assert!(
+                request(address, "GET", &format!("/thumb/{}", item.id), &paired)
+                    .await?
+                    .starts_with("HTTP/1.1 404")
+            );
+        }
+        server.revoke_devices()?;
+        assert!(
+            request(address, "GET", "/api/files", &paired)
+                .await?
+                .starts_with("HTTP/1.1 401")
+        );
+        server.stop().await?;
         Ok(())
     }
 

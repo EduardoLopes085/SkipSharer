@@ -7,15 +7,15 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use axum::Json;
 use serde::{Deserialize, Serialize};
 use skipsharer_core::{
     ShareStatus,
     paths::{ShareablePath, WindowsFileError},
 };
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
-use crate::{secrets::Secrets, state_file};
+use crate::{secrets::Secrets, state_file, thumbnails};
 
 const MAX_ITEMS: usize = 5_000;
 const MAX_HISTORY_BYTES: usize = 50 * 1024 * 1024;
@@ -55,9 +55,9 @@ pub struct LocalItem {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct History {
+struct History<T = HistoryItem> {
     version: u32,
-    items: Vec<HistoryItem>,
+    items: Vec<T>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -113,6 +113,11 @@ impl fmt::Display for LibraryError {
 impl Error for LibraryError {}
 
 impl Library {
+    /// Waits for a history write already scheduled on the blocking worker.
+    pub async fn flush(&self) {
+        drop(self.mutations.lock().await);
+    }
+
     /// Loads the saved library and checks the availability of its registered files.
     /// # Errors
     /// Returns an error if the history and any backup cannot be read.
@@ -129,7 +134,10 @@ impl Library {
             .filter_map(|record| {
                 let path = ShareablePath::restore(record.path.to_str()?).ok()?;
                 let key = path.dedup_key();
-                if ids.contains(&record.id) || !keys.insert(key.clone()) {
+                if record.id.get_version_num() != 4
+                    || ids.contains(&record.id)
+                    || !keys.insert(key.clone())
+                {
                     return None;
                 }
                 ids.insert(record.id);
@@ -183,7 +191,7 @@ impl Library {
         else {
             return vec![Err(LibraryError::Unavailable); count];
         };
-        let _mutation = self.mutations.lock().await;
+        let mutation = Arc::clone(&self.mutations).lock_owned().await;
         let Ok(before) = self.entries().map(|entries| entries.clone()) else {
             return vec![Err(LibraryError::Unavailable); count];
         };
@@ -195,7 +203,7 @@ impl Library {
             })
             .collect();
         if results.iter().any(Result::is_ok)
-            && let Err(error) = self.commit(&before, after).await
+            && let Err(error) = self.commit(&before, after, mutation).await
         {
             for result in results.iter_mut().filter(|result| result.is_ok()) {
                 *result = Err(error);
@@ -220,6 +228,7 @@ impl Library {
         }
         if let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) {
             entry.item.size = metadata.len();
+            entry.item.thumb = thumbnails::eligible(&entry.item.name, metadata.len());
             entry.status = ShareStatus::Active;
             return Ok(entry.item.clone());
         }
@@ -268,14 +277,14 @@ impl Library {
     /// # Errors
     /// Returns an error if the library is unavailable.
     pub async fn remove(&self, id: Uuid) -> Result<bool, LibraryError> {
-        let _mutation = self.mutations.lock().await;
+        let mutation = Arc::clone(&self.mutations).lock_owned().await;
         let before = self.entries()?.clone();
         let mut after = before.clone();
         after.retain(|entry| entry.item.id != id);
         if before.len() == after.len() {
             return Ok(false);
         }
-        self.commit(&before, after).await?;
+        self.commit(&before, after, mutation).await?;
         Ok(true)
     }
 
@@ -312,7 +321,7 @@ impl Library {
     /// # Errors
     /// Returns an error if the library is unavailable.
     pub async fn set_shared(&self, id: Uuid, shared: bool) -> Result<bool, LibraryError> {
-        let _mutation = self.mutations.lock().await;
+        let mutation = Arc::clone(&self.mutations).lock_owned().await;
         let before = self.entries()?.clone();
         let mut after = before.clone();
         let Some(entry) = after.iter_mut().find(|entry| entry.item.id == id) else {
@@ -320,7 +329,7 @@ impl Library {
         };
         if entry.shared != shared {
             entry.shared = shared;
-            self.commit(&before, after).await?;
+            self.commit(&before, after, mutation).await?;
         }
         Ok(true)
     }
@@ -349,6 +358,7 @@ impl Library {
             Ok((file, metadata)) => {
                 entry.status = ShareStatus::Active;
                 entry.item.size = metadata.len();
+                entry.item.thumb = thumbnails::eligible(&entry.item.name, metadata.len());
                 Ok(Some((entry.item.clone(), file, metadata)))
             }
             Err(_) => {
@@ -358,29 +368,46 @@ impl Library {
         }
     }
 
+    pub(crate) fn share_is_active(&self, id: Uuid) -> bool {
+        self.entries().is_ok_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.item.id == id && entry.shared && entry.status.is_eligible_for_listing()
+            })
+        })
+    }
+
     fn entries(&self) -> Result<MutexGuard<'_, Vec<Entry>>, LibraryError> {
         self.entries.lock().map_err(|_| LibraryError::Unavailable)
     }
 
-    async fn commit(&self, before: &[Entry], after: Vec<Entry>) -> Result<(), LibraryError> {
+    async fn commit(
+        &self,
+        before: &[Entry],
+        after: Vec<Entry>,
+        mutation: OwnedMutexGuard<()>,
+    ) -> Result<(), LibraryError> {
         if let Some(history) = self.history.clone() {
-            let old = state_file::json_bytes(to_history(before), MAX_HISTORY_BYTES)
-                .await
-                .map_err(|_| LibraryError::Storage)?;
-            let new = state_file::json_bytes(to_history(&after), MAX_HISTORY_BYTES)
-                .await
-                .map_err(|_| LibraryError::Storage)?;
-            if old != new {
-                tokio::task::spawn_blocking(move || {
-                    state_file::replace(&history.with_extension("bak"), &old)?;
-                    state_file::replace(&history, &new)
-                })
-                .await
-                .map_err(|_| LibraryError::Storage)?
-                .map_err(|_| LibraryError::Storage)?;
-            }
+            let previous = to_history(before);
+            let library = self.clone();
+            return tokio::task::spawn_blocking(move || {
+                let _mutation = mutation;
+                let old = state_file::json_bytes(previous, MAX_HISTORY_BYTES)
+                    .map_err(|_| LibraryError::Storage)?;
+                let new = state_file::json_bytes(to_history(&after), MAX_HISTORY_BYTES)
+                    .map_err(|_| LibraryError::Storage)?;
+                if old != new {
+                    state_file::replace(&history.with_extension("bak"), &old)
+                        .map_err(|_| LibraryError::Storage)?;
+                    state_file::replace(&history, &new).map_err(|_| LibraryError::Storage)?;
+                }
+                *library.entries()? = after;
+                Ok(())
+            })
+            .await
+            .map_err(|_| LibraryError::Storage)?;
         }
         *self.entries()? = after;
+        drop(mutation);
         Ok(())
     }
 }
@@ -391,18 +418,25 @@ fn shared_item(id: Uuid, path: &ShareablePath, size: u64) -> SharedItem {
         name: path.display_name().to_owned(),
         size,
         mime: "application/octet-stream",
-        thumb: false,
+        thumb: thumbnails::eligible(path.display_name(), size),
     }
 }
 
 fn read_history(path: &Path) -> Result<Option<Vec<HistoryItem>>, LibraryError> {
     let bytes = state_file::read(path, MAX_HISTORY_BYTES).map_err(|_| LibraryError::Storage)?;
     let Some(bytes) = bytes else { return Ok(None) };
-    let Json(history) = Json::<History>::from_bytes(&bytes).map_err(|_| LibraryError::Storage)?;
+    let history = serde_json::from_slice::<History<serde_json::Value>>(&bytes)
+        .map_err(|_| LibraryError::Storage)?;
     if history.version != 1 || history.items.len() > MAX_ITEMS {
         return Err(LibraryError::Storage);
     }
-    Ok(Some(history.items))
+    Ok(Some(
+        history
+            .items
+            .into_iter()
+            .filter_map(|value| serde_json::from_value(value).ok())
+            .collect(),
+    ))
 }
 
 fn to_history(entries: &[Entry]) -> History {

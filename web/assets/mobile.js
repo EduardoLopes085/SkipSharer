@@ -60,7 +60,8 @@ function render() {
     const preview = document.createElement("span");
     preview.className = "preview";
     preview.setAttribute("aria-hidden", "true");
-    preview.textContent = extension?.toUpperCase() ?? "ARQ";
+    preview.textContent =
+      extension && extension.length <= 4 ? extension.toUpperCase() : "ARQ";
     if (item.thumb) {
       const image = document.createElement("img");
       image.alt = "";

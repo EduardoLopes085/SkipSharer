@@ -30,7 +30,7 @@ Formato: `D-nnn · status · decisão · por quê · consequência`. Não reescr
 
 **D-013 · Docs para o agente: `AGENTS.md` curto na raiz + `AGENTS.md` aninhados + docs sob demanda.** Reduz tokens (carregar só o necessário).
 
-**D-014 · Pareamento inicial por convite local de uso único.** O PIN de seis dígitos ou o link resgata o mesmo convite e emite um cookie de sessão. A administração fica no desktop.
+**D-014 · Pareamento inicial por convite local de uso único.** O PIN e o link resgatam o mesmo convite. O navegador recebe um cookie revogável com validade de um ano. O PC salva somente o verificador SHA-256 sob proteção DPAPI no perfil Windows.
 
 **D-015 · Tauri 2 e React para a primeira interface desktop.** O usuário aprovou a stack para Windows e a implementação direta em código. Medições de abertura e RAM seguem os critérios de `FEATURES.md`.
 

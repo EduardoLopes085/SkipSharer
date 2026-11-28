@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::{
     devices::SESSION_TTL, lan::host_matches, library::Library, secrets::Transfer, sessions::Access,
+    thumbnails::Thumbnails,
 };
 
 const SESSION_COOKIE: &str = "skipsharer_session";
@@ -42,6 +43,7 @@ pub(crate) struct HttpState {
     pub(crate) library: Library,
     pub(crate) access: Arc<Access>,
     pub(crate) downloads: Arc<Semaphore>,
+    pub(crate) thumbnails: Arc<Thumbnails>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +59,7 @@ pub(crate) fn router(state: HttpState) -> Router {
         .route("/pair", get(pair_pin))
         .route("/pair/{token}", get(pair))
         .route("/api/files", get(list))
+        .route("/thumb/{id}", get(thumbnail))
         .route("/download/{id}", get(download))
         .route("/secret", get(secret_page))
         .route("/secret/{token}", get(claim_secret))
@@ -200,6 +203,23 @@ async fn list(headers: HeaderMap, State(state): State<HttpState>) -> Response {
     match state.library.list() {
         Ok(items) => Json(items).into_response(),
         Err(_) => unavailable(),
+    }
+}
+
+async fn thumbnail(
+    headers: HeaderMap,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Response {
+    if !paired(&headers, &state.access) {
+        return unauthorized();
+    }
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return not_found();
+    };
+    match state.thumbnails.get(&state.library, id).await {
+        Some(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        None => not_found(),
     }
 }
 

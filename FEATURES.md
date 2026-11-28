@@ -154,7 +154,7 @@ IP de origem privado; validação de `Host`; sem CORS; cabeçalhos de segurança
 ### F-207 · Pareamento do celular [V1]
 **Fluxo:** UI mostra QR (e link curto + PIN de 6 dígitos como alternativa). O celular abre o link, o servidor troca o token de pareamento (uso único, ~2 min) por **cookie de dispositivo** e redireciona para URL limpa. Sem cookie válido, `/api/files`, `/download` e `/thumb` respondem `401` genérico.
 **UI:** lista aparelhos pareados (nome do navegador/modelo aproximado, último uso) e permite revogar um ou todos. Opção "exigir pareamento" (padrão ligado) — desligar mostra aviso de risco.
-**NÃO deve:** reutilizar token; aceitar PIN após 5 erros; guardar cookie em disco de forma legível se houver persistência (padrão: pareamentos somem ao reiniciar o app); colocar token em log, `Referer` ou histórico do navegador (por isso o redirect); permitir pareamento a partir de IP público.
+**NÃO deve:** reutilizar token; aceitar PIN após 5 erros; guardar o cookie no PC que compartilha (o perfil Windows guarda somente o verificador protegido); colocar token em log, `Referer` ou histórico do navegador (por isso o redirect); permitir pareamento a partir de IP público. O pareamento sobrevive ao reinício com validade de um ano e pode ser revogado.
 **Aceite:** token usado duas vezes → falha idêntica a token inexistente; 5 PINs errados bloqueiam.
 
 ### F-208 · Cancelamento e quedas [MVP]

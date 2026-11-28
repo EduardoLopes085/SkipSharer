@@ -91,11 +91,16 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
     async function readPairing() {
       try {
         const current = await invoke<Invite | null>("current_pairing");
-        if (active) setInvite(current ?? undefined);
+        if (active) {
+          setInvite(current ?? undefined);
+          if (current) timer = window.setTimeout(readPairing, 900);
+        }
       } catch (error) {
-        if (active) setError(errorText(error));
+        if (active) {
+          setError(errorText(error));
+          timer = window.setTimeout(readPairing, 3000);
+        }
       }
-      if (active) timer = window.setTimeout(readPairing, 900);
     }
     void readPairing();
     return () => {
@@ -251,7 +256,11 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
             </p>
           </div>
           {!settings && (
-            <button className="primary" disabled={busy || !snapshot?.ready} onClick={chooseFiles}>
+            <button
+              className="primary"
+              disabled={busy || !snapshot?.ready}
+              onClick={chooseFiles}
+            >
               Adicionar arquivos
             </button>
           )}
@@ -367,7 +376,10 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       Parar servidor LAN
                     </button>
                   ) : (
-                    <button className="primary" disabled={busy || !snapshot?.ready}>
+                    <button
+                      className="primary"
+                      disabled={busy || !snapshot?.ready}
+                    >
                       Iniciar compartilhamento
                     </button>
                   )}

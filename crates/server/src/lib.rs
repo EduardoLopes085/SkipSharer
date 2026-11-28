@@ -10,6 +10,7 @@ mod routes;
 mod secrets;
 mod sessions;
 mod state_file;
+mod thumbnails;
 mod transport;
 
 pub use devices::Devices;

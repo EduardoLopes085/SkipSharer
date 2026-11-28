@@ -5,7 +5,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use skipsharer_core::windows::{hash_pairing_token, protect_user_data, unprotect_user_data};
+use sha2::{Digest, Sha256};
+use skipsharer_core::windows::{protect_user_data, unprotect_user_data};
 use subtle::{Choice, ConstantTimeEq};
 
 use crate::{sessions::random_token, state_file};
@@ -57,7 +58,7 @@ impl Devices {
         }
         let token = random_token()?;
         next.push(Device {
-            verifier: hash_pairing_token(&token).ok()?,
+            verifier: Sha256::digest(token).into(),
             expires: now.checked_add(SESSION_TTL.as_secs())?,
         });
         self.write(&next).ok()?;
@@ -66,13 +67,10 @@ impl Devices {
     }
 
     pub(crate) fn authorizes(&self, token: &[u8; 32]) -> bool {
-        let (Some(now), Ok(verifier), Ok(entries)) = (
-            seconds_now(),
-            hash_pairing_token(token),
-            self.entries.lock(),
-        ) else {
+        let (Some(now), Ok(entries)) = (seconds_now(), self.entries.lock()) else {
             return false;
         };
+        let verifier: [u8; 32] = Sha256::digest(token).into();
         bool::from(entries.iter().fold(Choice::from(0), |valid, device| {
             valid
                 | (device.verifier.ct_eq(&verifier) & Choice::from(u8::from(device.expires > now)))
@@ -117,19 +115,18 @@ fn deserialize(bytes: &[u8]) -> io::Result<Vec<Device>> {
             data.len().is_multiple_of(RECORD_LENGTH) && data.len() / RECORD_LENGTH <= MAX_DEVICES
         })
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid device database"))?;
-    Ok(data
-        .chunks_exact(RECORD_LENGTH)
+    data.as_chunks::<RECORD_LENGTH>()
+        .0
+        .iter()
         .map(|record| {
-            let mut verifier = [0; 32];
-            let mut expiry = [0; 8];
-            verifier.copy_from_slice(&record[..32]);
-            expiry.copy_from_slice(&record[32..]);
-            Device {
-                verifier,
-                expires: u64::from_le_bytes(expiry),
-            }
+            let (verifier, expiry) = record.split_at_checked(32)?;
+            Some(Device {
+                verifier: verifier.try_into().ok()?,
+                expires: u64::from_le_bytes(expiry.try_into().ok()?),
+            })
         })
-        .collect())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid device record"))
 }
 
 #[cfg(test)]
@@ -138,15 +135,16 @@ mod tests {
 
     #[test]
     fn protected_database_survives_restart_and_revocation() -> io::Result<()> {
-        let path = std::env::temp_dir()
-            .join(format!("skipsharer-devices-{}", std::process::id()))
-            .join("test.dat");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("devices.dat");
         let store = Devices::load(path.clone())?;
         let token = store
             .issue()
             .ok_or_else(|| io::Error::other("token unavailable"))?;
         let mut altered = token;
-        altered[0] ^= 1;
+        if let Some(first) = altered.first_mut() {
+            *first ^= 1;
+        }
         let restored = Devices::load(path.clone())?;
         assert!(restored.authorizes(&token));
         assert!(!restored.authorizes(&altered));
@@ -155,11 +153,12 @@ mod tests {
         restored.revoke()?;
         assert!(!Devices::load(path.clone())?.authorizes(&token));
         let mut corrupt = original;
-        corrupt[20] ^= 1;
+        if let Some(byte) = corrupt.last_mut() {
+            *byte ^= 1;
+        }
         std::fs::write(&path, corrupt)?;
         assert!(Devices::load(path.clone()).is_err());
-        std::fs::remove_file(&path)?;
-        std::fs::remove_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)
+        Ok(())
     }
 
     #[test]
@@ -171,7 +170,7 @@ mod tests {
             .lock()
             .map_err(|_| io::Error::other("device database unavailable"))?
             .push(Device {
-                verifier: hash_pairing_token(&token)?,
+                verifier: Sha256::digest(token).into(),
                 expires: 0,
             });
         assert!(!store.authorizes(&token));
