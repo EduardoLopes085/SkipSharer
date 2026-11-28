@@ -1,0 +1,32 @@
+name: Relatar um bug
+description: Registre um comportamento inesperado do SkipSharer.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Para vulnerabilidades, use o canal privado indicado em `SECURITY.md`. Anonimize nomes, caminhos, endereços de rede e tokens antes de anexar evidências.
+  - type: input
+    id: environment
+    attributes:
+      label: Versão e ambiente
+      description: Informe a versão ou commit do app, o sistema do PC e, se relevante, o navegador e sistema do celular.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Passos para observar o problema
+      placeholder: "1. Abra o app…"
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Resultado observado e esperado
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidências anonimizadas
+      description: Inclua capturas, logs ou frequência do problema, se ajudarem no diagnóstico.

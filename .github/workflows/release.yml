@@ -1,0 +1,102 @@
+name: Release Windows
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  installer:
+    name: Instalador Windows x64
+    needs: ci
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/ui
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validar tag, commit e versão
+        id: version
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Use uma tag estável no formato vMAJOR.MINOR.PATCH.'
+          }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'A tag deve apontar para um commit de main.' }
+          ./scripts/check.ps1 RequireRelease
+          $config = Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($config.version -cne $env:GITHUB_REF_NAME.Substring(1)) {
+            throw 'A versão do Tauri precisa corresponder à tag.'
+          }
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Gerar instalador NSIS
+        run: |
+          npm.cmd --prefix ui ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./ui/node_modules/.bin/tauri.cmd build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+      - name: Preparar instalador e licenças
+        run: |
+          $bundle = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/bundle/nsis'
+          $installers = @(Get-ChildItem -LiteralPath $bundle -File -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) { throw 'O build deve produzir exatamente um instalador NSIS.' }
+          if ($installers[0].Length -gt 30000000) { throw 'O instalador passou de 30 MB (FEATURES.md §0.4).' }
+          New-Item -ItemType Directory -Name release-assets | Out-Null
+          Copy-Item -LiteralPath $installers[0].FullName -Destination "release-assets/SkipSharer-$env:GITHUB_REF_NAME-windows-x64-setup.exe"
+          Copy-Item -LiteralPath LICENSE, THIRD_PARTY_LICENSES.txt -Destination release-assets
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x64-release
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Criar rascunho no GitHub
+    needs: installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-x64-release
+          path: release-assets
+      - name: Gerar SHA-256
+        working-directory: release-assets
+        run: sha256sum -- ./* > SHA256SUMS.txt
+      - name: Anexar arquivos ao rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_COMMIT: ${{ needs.installer.outputs.commit }}
+        run: |
+          tag_commit=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$BUILT_COMMIT" ]]; then
+            echo 'A tag mudou desde a compilação ou não aponta para o commit esperado.' >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --draft --generate-notes

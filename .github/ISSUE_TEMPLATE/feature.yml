@@ -1,0 +1,23 @@
+name: Sugerir uma melhoria
+description: Proponha um comportamento novo ou uma melhoria no SkipSharer.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema ou necessidade
+      description: Descreva a situação e quem se beneficia da mudança.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Comportamento desejado
+      description: Explique o resultado esperado e como verificar que a solução funciona.
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: Contexto adicional
+      description: Se souber, cite o item F-xxx em `FEATURES.md` e possíveis impactos de segurança ou desempenho.

@@ -1,0 +1,6 @@
+# Review ownership for automation, builds and dependency policy.
+/.github/ @EduardoLopes085
+/scripts/check.ps1 @EduardoLopes085
+/justfile @EduardoLopes085
+/deny.toml @EduardoLopes085
+/SECURITY.md @EduardoLopes085

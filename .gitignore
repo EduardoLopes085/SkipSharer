@@ -1,0 +1,48 @@
+# Rust and Tauri build output
+target/
+/release-assets/
+src-tauri/gen/schemas/
+*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# React, Vite and local test output
+node_modules/
+/ui/dist/
+/ui/.vite/
+coverage/
+*.tsbuildinfo
+npm-debug.log*
+*.log
+
+# Environment files, credentials and signing keys
+.env
+.env.*
+!.env.example
+!.env.*.example
+.npmrc.local
+*.key
+*.pem
+*.pfx
+*.p12
+*.ppk
+*.snk
+
+# Local IDE and design-tool settings
+/.idea/
+/.vscode/*
+!/.vscode/extensions.json
+!/.vscode/settings.json
+/.impeccable/*.local.json
+*.user
+*.suo
+*.swp
+*~
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Cargo.lock and ui/package-lock.json belong in Git.

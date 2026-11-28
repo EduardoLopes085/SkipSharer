@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 11 * * 2'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  workflows:
+    name: GitHub Actions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validar workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+  windows:
+    name: Qualidade no Windows
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: ${{ hashFiles('ui/package.json') != '' }}
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Preparar rustfmt e Clippy
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        run: rustup component add rustfmt clippy
+      - name: Verificar código
+        run: ./scripts/check.ps1 Check
+      - name: Preparar auditoria Rust
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        run: |
+          cargo install --locked --version 0.23.0 cargo-audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo install --locked --version 0.22.2 cargo-deny
+      - name: Auditar dependências
+        run: ./scripts/check.ps1 Audit
