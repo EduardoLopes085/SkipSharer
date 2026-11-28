@@ -1,8 +1,14 @@
 use std::{
+    fs::Metadata,
+    io::SeekFrom,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
+    time::UNIX_EPOCH,
 };
 
 use axum::{
@@ -16,8 +22,8 @@ use axum::{
 };
 use hyper::body::Frame;
 use tokio::{
-    io::AsyncReadExt,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -25,10 +31,12 @@ use uuid::Uuid;
 use crate::{
     lan::host_matches,
     library::Library,
+    secrets::Transfer,
     sessions::{Access, SESSION_TTL},
 };
 
 const SESSION_COOKIE: &str = "skipsharer_session";
+const SECRET_COOKIE: &str = "skipsharer_recipient";
 const BUFFER: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -42,14 +50,20 @@ pub(crate) struct HttpState {
 #[derive(Clone, Copy)]
 pub(crate) struct Peer(pub(crate) IpAddr);
 
+pub(crate) struct TransferMonitor(pub(crate) Mutex<Option<oneshot::Sender<Transfer>>>);
+
 pub(crate) fn router(state: HttpState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/assets/mobile.css", get(mobile_style))
         .route("/assets/mobile.js", get(mobile_script))
+        .route("/pair", get(pair_pin))
         .route("/pair/{token}", get(pair))
         .route("/api/files", get(list))
         .route("/download/{id}", get(download))
+        .route("/secret", get(secret_page))
+        .route("/secret/{token}", get(claim_secret))
+        .route("/secret/download", get(download_secret))
         .fallback(|| async { not_found() })
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -134,18 +148,44 @@ async fn pair(
     let Some(session) = state.access.pair(peer.0, &token) else {
         return unauthorized();
     };
-    let cookie = format!(
-        "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        SESSION_TTL.as_secs()
-    );
     (
         StatusCode::SEE_OTHER,
         [
             (header::LOCATION, "/"),
-            (header::SET_COOKIE, cookie.as_str()),
+            (header::SET_COOKIE, &session_cookie(&session)),
         ],
     )
         .into_response()
+}
+
+async fn pair_pin(
+    State(state): State<HttpState>,
+    Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
+) -> Response {
+    // A cross-origin browser request cannot set this header without CORS.
+    let mut pins = headers.get_all("x-skipsharer-pin").iter();
+    let Some(pin) = pins.next().and_then(|value| value.to_str().ok()) else {
+        return unauthorized();
+    };
+    if pins.next().is_some() {
+        return unauthorized();
+    }
+    let Some(session) = state.access.pair_pin(peer.0, pin) else {
+        return unauthorized();
+    };
+    (
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, session_cookie(&session))],
+    )
+        .into_response()
+}
+
+fn session_cookie(session: &str) -> String {
+    format!(
+        "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        SESSION_TTL.as_secs()
+    )
 }
 
 async fn list(headers: HeaderMap, State(state): State<HttpState>) -> Response {
@@ -170,12 +210,7 @@ async fn download(
         return not_found();
     };
     let Ok(permit) = Arc::clone(&state.downloads).try_acquire_owned() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "2")],
-            "Tente novamente em alguns segundos.",
-        )
-            .into_response();
+        return download_busy();
     };
     let (item, file, metadata) = match state.library.open(id).await {
         Ok(Some(opened)) => opened,
@@ -183,16 +218,160 @@ async fn download(
         Err(_) => return unavailable(),
     };
     let size = metadata.len();
-    let stream = ReaderStream::with_capacity(tokio::fs::File::from_std(file).take(size), BUFFER);
+    attachment_response(
+        tokio::fs::File::from_std(file),
+        &item.name,
+        item.mime,
+        size,
+        permit,
+        None,
+    )
+}
+
+async fn claim_secret(State(state): State<HttpState>, Path(token): Path<String>) -> Response {
+    let Some(recipient) = state.library.secrets.claim(&token) else {
+        return not_found();
+    };
+    let cookie = format!("{SECRET_COOKIE}={recipient}; HttpOnly; SameSite=Strict; Path=/secret");
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, "/secret"), (header::SET_COOKIE, &cookie)],
+    )
+        .into_response()
+}
+
+async fn secret_page() -> Html<&'static str> {
+    Html(include_str!("../../../web/secret.html"))
+}
+
+async fn download_secret(
+    headers: HeaderMap,
+    State(state): State<HttpState>,
+    Extension(monitor): Extension<Arc<TransferMonitor>>,
+) -> Response {
+    let secrets = &state.library.secrets;
+    let Some(key) = cookie(&headers, SECRET_COOKIE).filter(|key| secrets.claimed_by(key)) else {
+        return not_found();
+    };
+    let Ok(permit) = Arc::clone(&state.downloads).try_acquire_owned() else {
+        return download_busy();
+    };
+    let Some(mut lease) = secrets.begin(key).await else {
+        return not_found();
+    };
+    let name = lease.path.display_name().to_owned();
+    let Ok(Ok((file, metadata))) = tokio::task::spawn_blocking(move || lease.path.open()).await
+    else {
+        return not_found();
+    };
+    let total = metadata.len();
+    let version = file_version(&metadata);
+    let can_resume = lease.offset > 0
+        && version.as_ref().is_some_and(|etag| {
+            lease.version == *etag
+                && headers
+                    .get(header::IF_RANGE)
+                    .is_none_or(|value| value == etag)
+        });
+    let mut ranges = headers.get_all(header::RANGE).iter();
+    let range = match ranges.next().filter(|_| can_resume) {
+        Some(value) => {
+            let Some(range) = value
+                .to_str()
+                .ok()
+                .filter(|_| ranges.next().is_none())
+                .and_then(|value| byte_range(value, total))
+            else {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                )
+                    .into_response();
+            };
+            // A final range completes the delivery only if the prefix was already sent.
+            (range.0 <= lease.offset).then_some(range)
+        }
+        None => None,
+    };
+    let (start, end) = range.unwrap_or((0, total));
+    let length = end - start;
+    let mut file = tokio::fs::File::from_std(file);
+    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        return not_found();
+    }
+    let progress = lease
+        .transfer
+        .track(version.clone().unwrap_or_default(), start, length, total);
+    let sender = monitor.0.lock().ok().and_then(|mut sender| sender.take());
+    if !sender.is_some_and(|sender| sender.send(lease.transfer).is_ok()) {
+        return unavailable();
+    }
+    let mut response = attachment_response(
+        file,
+        &name,
+        "application/octet-stream",
+        length,
+        permit,
+        Some(progress),
+    );
+    let response_headers = response.headers_mut();
+    if let Some(version) = version.and_then(|value| value.parse().ok()) {
+        response_headers.insert(header::ETAG, version);
+        response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    if range.is_some() {
+        if let Ok(value) = format!("bytes {start}-{}/{total}", end - 1).parse() {
+            response_headers.insert(header::CONTENT_RANGE, value);
+        }
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    response
+}
+
+fn file_version(metadata: &Metadata) -> Option<String> {
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!(
+        "\"{:x}-{:x}\"",
+        metadata.len(),
+        modified.as_nanos()
+    ))
+}
+
+// Returns [start, end) for a single HTTP byte range.
+fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if start.is_empty() {
+        let suffix = end.parse::<u64>().ok()?;
+        return (suffix > 0 && size > 0).then_some((size.saturating_sub(suffix), size));
+    }
+    let start = start.parse::<u64>().ok()?;
+    let end = if end.is_empty() {
+        size
+    } else {
+        end.parse::<u64>().ok()?.saturating_add(1).min(size)
+    };
+    (start < end).then_some((start, end))
+}
+
+fn attachment_response(
+    file: tokio::fs::File,
+    name: &str,
+    mime: &str,
+    size: u64,
+    permit: OwnedSemaphorePermit,
+    progress: Option<Arc<AtomicU64>>,
+) -> Response {
+    let stream = ReaderStream::with_capacity(file.take(size), BUFFER);
     (
         [
-            (header::CONTENT_TYPE, item.mime.to_owned()),
+            (header::CONTENT_TYPE, mime.to_owned()),
             (header::CONTENT_LENGTH, size.to_string()),
-            (header::CONTENT_DISPOSITION, attachment(&item.name)),
+            (header::CONTENT_DISPOSITION, attachment(name)),
         ],
         Body::new(DownloadBody {
             body: Body::from_stream(stream),
             _permit: permit,
+            progress,
         }),
     )
         .into_response()
@@ -201,6 +380,7 @@ async fn download(
 struct DownloadBody {
     body: Body,
     _permit: OwnedSemaphorePermit,
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl HttpBody for DownloadBody {
@@ -211,25 +391,34 @@ impl HttpBody for DownloadBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if let (Some(progress), Poll::Ready(Some(Ok(frame)))) = (&self.progress, &frame)
+            && let Some(data) = frame.data_ref()
+        {
+            progress.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        frame
     }
 }
 
 fn paired(headers: &HeaderMap, access: &Access) -> bool {
+    cookie(headers, SESSION_COOKIE).is_some_and(|value| access.session_is_valid(value))
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut cookie = None;
     for header in headers.get_all(header::COOKIE) {
-        let Ok(header) = header.to_str() else {
-            return false;
-        };
+        let header = header.to_str().ok()?;
         for entry in header.split(';') {
-            if let Some((SESSION_COOKIE, value)) = entry.trim().split_once('=')
+            if let Some((key, value)) = entry.trim().split_once('=')
+                && key == name
                 && cookie.replace(value).is_some()
             {
-                return false;
+                return None;
             }
         }
     }
-    cookie.is_some_and(|value| access.session_is_valid(value))
+    cookie
 }
 
 fn attachment(name: &str) -> String {
@@ -279,6 +468,15 @@ fn not_found() -> Response {
 
 fn unavailable() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, "Serviço indisponível.").into_response()
+}
+
+fn download_busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "2")],
+        "Tente novamente em alguns segundos.",
+    )
+        .into_response()
 }
 
 #[cfg(test)]

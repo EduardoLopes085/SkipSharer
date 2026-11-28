@@ -3066,6 +3066,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "skipsharer-server",
+ "skipsharer-windows-network",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -3092,6 +3093,13 @@ dependencies = [
 
 [[package]]
 name = "skipsharer-windows-file"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "skipsharer-windows-network"
 version = "0.1.0"
 dependencies = [
  "windows-sys 0.61.2",

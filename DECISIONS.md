@@ -30,7 +30,7 @@ Formato: `D-nnn · status · decisão · por quê · consequência`. Não reescr
 
 **D-013 · Docs para o agente: `AGENTS.md` curto na raiz + `AGENTS.md` aninhados + docs sob demanda.** Reduz tokens (carregar só o necessário).
 
-**D-014 · Pareamento inicial pelo link local de uso único.** O link expira e é trocado por um cookie de sessão. A administração fica no desktop. O QR poderá transportar o mesmo link.
+**D-014 · Pareamento inicial por convite local de uso único.** O PIN de seis dígitos ou o link resgata o mesmo convite e emite um cookie de sessão. A administração fica no desktop.
 
 **D-015 · Tauri 2 e React para a primeira interface desktop.** O usuário aprovou a stack para Windows e a implementação direta em código. Medições de abertura e RAM seguem os critérios de `FEATURES.md`.
 

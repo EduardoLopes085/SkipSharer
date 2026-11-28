@@ -9,8 +9,14 @@ type Item = {
   shared: boolean;
   available: boolean;
 };
-type Snapshot = { items: Item[]; address: string | null };
+type Secret = { name: string; link: string | null };
+type Snapshot = {
+  items: Item[];
+  address: string | null;
+  secret: Secret | null;
+};
 type Selection = { selected: number; errors: string[] };
+type Invite = { pin: string; link: string; expires_in: number };
 
 function formatSize(bytes: number) {
   const unit = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 1 });
@@ -38,13 +44,18 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [search, setSearch] = useState("");
   const [sharingOnly, setSharingOnly] = useState(false);
   const [ip, setIp] = useState("");
+  const ipEdited = useRef(false);
+  const [detectingIp, setDetectingIp] = useState(false);
   const [port, setPort] = useState("8787");
-  const [link, setLink] = useState("");
+  const [invite, setInvite] = useState<Invite>();
+  const [inviteExpired, setInviteExpired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const linkField = useRef<HTMLInputElement>(null);
-  const address = snapshot?.address;
+  const secretField = useRef<HTMLInputElement>(null);
+  const address = snapshot?.address ?? null;
+  const secret = snapshot?.secret ?? null;
   const items = snapshot?.items ?? [];
   const visible = items.filter(
     (item) =>
@@ -57,8 +68,20 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const refresh = useCallback(async () => {
     const current = await invoke<Snapshot>("snapshot");
     setSnapshot(current);
-    if (!current.address) setLink("");
+    if (!current.address) {
+      setInvite(undefined);
+      setInviteExpired(false);
+    }
   }, []);
+
+  useEffect(() => {
+    if (!invite) return;
+    const timer = window.setTimeout(() => {
+      setInvite(undefined);
+      setInviteExpired(true);
+    }, invite.expires_in * 1000);
+    return () => window.clearTimeout(timer);
+  }, [invite]);
 
   useEffect(() => {
     const update = () => {
@@ -75,6 +98,30 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
       window.removeEventListener("skipsharer-refresh", update);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    if (!secret) return;
+    const timer = window.setTimeout(() => {
+      void refresh().catch((error: unknown) => setError(errorText(error)));
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [refresh, secret]);
+
+  const detectIp = useCallback(async () => {
+    setDetectingIp(true);
+    try {
+      const detected = await invoke<string | null>("suggest_lan_ip");
+      if (!ipEdited.current) setIp(detected ?? "");
+    } catch (error) {
+      if (!ipEdited.current) setError(errorText(error));
+    } finally {
+      setDetectingIp(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (settings && !address && !ipEdited.current) void detectIp();
+  }, [settings, address, detectIp]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -102,6 +149,21 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         );
       if (result.errors.length) setError(result.errors.join(". "));
     });
+  }
+
+  async function copyLink(link: string, field: HTMLInputElement | null) {
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(link);
+        setMessage("Link copiado.");
+        return;
+      }
+    } catch {
+      // Some WebView or OS policies require manual copying.
+    }
+    field?.focus();
+    field?.select();
+    setMessage("Pressione Ctrl+C para copiar.");
   }
 
   function changeTheme(nextTheme: Theme) {
@@ -208,9 +270,9 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               >
                 <h2 id="network-title">Rede local</h2>
                 <p>
-                  Use o endereço IP do PC na mesma rede do celular. Em uma rede
-                  confiável, você pode consultar o endereço com{" "}
-                  <code>ipconfig</code>.
+                  O SkipSharer sugere o IPv4 do Wi-Fi ou Ethernet. Você pode
+                  editar o IP e a porta. Se o campo ficar vazio, consulte o IPv4
+                  com <code>ipconfig</code>.
                 </p>
                 <form
                   onSubmit={(event) => {
@@ -224,12 +286,29 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                     Endereço IP do PC
                     <input
                       value={ip}
-                      onChange={(event) => setIp(event.target.value)}
+                      onChange={(event) => {
+                        ipEdited.current = true;
+                        setIp(event.target.value);
+                      }}
                       disabled={Boolean(address)}
                       placeholder="192.168.1.20"
                       required
                     />
                   </label>
+                  {!address && (
+                    <button
+                      className="secondary"
+                      type="button"
+                      disabled={detectingIp || busy}
+                      onClick={() => {
+                        ipEdited.current = false;
+                        setError("");
+                        void detectIp();
+                      }}
+                    >
+                      {detectingIp ? "Detectando IP…" : "Detectar IP"}
+                    </button>
+                  )}
                   <label>
                     Porta
                     <input
@@ -249,7 +328,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       disabled={busy}
                       onClick={() => void run(() => invoke("stop_server"))}
                     >
-                      Pausar compartilhamento
+                      Parar servidor LAN
                     </button>
                   ) : (
                     <button className="primary" disabled={busy}>
@@ -309,13 +388,18 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       <span className="file-mark" aria-hidden="true" />
                       <span className="file-name" title={item.name}>
                         {item.name}
-                        {!item.available && <small>Ausente</small>}
+                        <small data-shared={item.available && item.shared}>
+                          {item.available
+                            ? item.shared
+                              ? "Compartilhando"
+                              : "Pausado"
+                            : "Ausente"}
+                        </small>
                       </span>
                       <span className="filesize">{formatSize(item.size)}</span>
                       <button
                         className="share-toggle"
-                        aria-pressed={item.shared}
-                        aria-label={`Compartilhar ${item.name}`}
+                        aria-label={`${item.shared ? "Pausar" : "Retomar"} ${item.name}`}
                         disabled={busy}
                         onClick={() =>
                           void run(() =>
@@ -326,7 +410,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                           )
                         }
                       >
-                        {item.shared ? "Compartilhando" : "Pausado"}
+                        {item.shared ? "Pausar" : "Retomar"}
                       </button>
                       <button
                         className="text-button"
@@ -344,85 +428,154 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               )}
             </section>
           )}
-          <section className="connection" aria-labelledby="connection-title">
-            <h2 id="connection-title">Conectar celular</h2>
-            {address ? (
-              <>
-                <p className="address">{address}</p>
-                <p>
-                  Abra o link em um celular na mesma rede. Ele pode ser usado
-                  uma vez e expira em 2 minutos.
-                </p>
-                <button
-                  className="primary"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () =>
-                      setLink(await invoke<string>("pairing_link")),
-                    )
-                  }
-                >
-                  Gerar link de pareamento
-                </button>
-                {link && (
-                  <div className="copy-link">
-                    <label>
-                      Link temporário
-                      <input
-                        ref={linkField}
-                        value={link}
-                        readOnly
-                        onFocus={(event) => event.target.select()}
-                      />
-                    </label>
+          <div className="settings-stack">
+            <section className="connection" aria-labelledby="connection-title">
+              <h2 id="connection-title">Parear aparelho</h2>
+              {address ? (
+                <>
+                  <p className="address">http://{address}</p>
+                  <p>
+                    Abra este endereço no navegador de um aparelho na mesma rede
+                    e digite o código exibido aqui. Gere um código para cada
+                    aparelho novo.
+                  </p>
+                  {invite && (
+                    <>
+                      <div className="pair-code" role="status">
+                        <span>Código de pareamento</span>
+                        <strong>{invite.pin}</strong>
+                        <span>Uso único · válido por 2 minutos</span>
+                      </div>
+                      <details className="pair-alternative">
+                        <summary>Usar o link de pareamento</summary>
+                        <div className="copy-link">
+                          <label>
+                            Link temporário
+                            <input
+                              ref={linkField}
+                              value={invite.link}
+                              readOnly
+                              onFocus={(event) => event.target.select()}
+                            />
+                          </label>
+                          <button
+                            className="secondary"
+                            onClick={() =>
+                              void copyLink(invite.link, linkField.current)
+                            }
+                          >
+                            Copiar link
+                          </button>
+                        </div>
+                      </details>
+                    </>
+                  )}
+                  {inviteExpired && (
+                    <p role="status">
+                      O código expirou. Gere outro para parear.
+                    </p>
+                  )}
+                  <button
+                    className={invite ? "secondary" : "primary"}
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        setInvite(await invoke<Invite>("pairing_invite"));
+                        setInviteExpired(false);
+                      })
+                    }
+                  >
+                    {invite || inviteExpired
+                      ? "Gerar novo código"
+                      : "Gerar código"}
+                  </button>
+                  <button
+                    className="text-button"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        await invoke("revoke_devices");
+                        setInvite(undefined);
+                        setInviteExpired(false);
+                        setMessage("Acessos revogados.");
+                      })
+                    }
+                  >
+                    Revogar acessos
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p>
+                    Inicie o servidor LAN nas configurações para parear
+                    aparelhos.
+                  </p>
+                  {!settings && (
+                    <a className="secondary" href="#configuracoes">
+                      Abrir configurações
+                    </a>
+                  )}
+                </>
+              )}
+            </section>
+            {!settings && address && (
+              <section className="connection" aria-labelledby="secret-title">
+                <h2 id="secret-title">Envio secreto</h2>
+                {secret ? (
+                  <>
+                    <p className="secret-name">
+                      <strong>{secret.name}</strong>
+                    </p>
+                    {secret.link ? (
+                      <div className="copy-link">
+                        <label>
+                          Link exclusivo
+                          <input
+                            ref={secretField}
+                            value={secret.link}
+                            readOnly
+                            onFocus={(event) => event.target.select()}
+                          />
+                        </label>
+                        <button
+                          className="secondary"
+                          onClick={() => {
+                            if (secret.link)
+                              void copyLink(secret.link, secretField.current);
+                          }}
+                        >
+                          Copiar link exclusivo
+                        </button>
+                      </div>
+                    ) : (
+                      <p>O destinatário abriu o link. Aguardando o download.</p>
+                    )}
+                    <button
+                      className="text-button"
+                      disabled={busy}
+                      onClick={() => void run(() => invoke("cancel_secret"))}
+                    >
+                      Cancelar envio
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      Envie um arquivo fora da biblioteca. O primeiro aparelho
+                      que abrir o link poderá baixá-lo.
+                    </p>
                     <button
                       className="secondary"
-                      onClick={async () => {
-                        try {
-                          if (navigator.clipboard) {
-                            await navigator.clipboard.writeText(link);
-                            setMessage("Link copiado.");
-                            return;
-                          }
-                        } catch {
-                          // Some WebView or OS policies require manual copying.
-                        }
-                        linkField.current?.focus();
-                        linkField.current?.select();
-                        setMessage("Pressione Ctrl+C para copiar.");
-                      }}
+                      disabled={busy}
+                      onClick={() => void run(() => invoke("choose_secret"))}
                     >
-                      Copiar link
+                      Escolher arquivo secreto
                     </button>
-                  </div>
+                  </>
                 )}
-                <button
-                  className="text-button"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      await invoke("revoke_devices");
-                      setLink("");
-                      setMessage("Acessos revogados.");
-                    })
-                  }
-                >
-                  Revogar acessos
-                </button>
-              </>
-            ) : (
-              <>
-                <p>
-                  Ative o compartilhamento nas configurações para gerar o link.
-                </p>
-                {!settings && (
-                  <a className="secondary" href="#configuracoes">
-                    Abrir configurações
-                  </a>
-                )}
-              </>
+              </section>
             )}
-          </section>
+          </div>
         </div>
       </main>
     </div>

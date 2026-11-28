@@ -4,8 +4,15 @@ const searchRow = document.getElementById("search-row");
 const status = document.getElementById("status");
 const files = document.getElementById("files");
 const count = document.getElementById("count");
+const title = document.getElementById("title");
+const pairForm = document.getElementById("pair-form");
+const pin = document.getElementById("pin");
+const pairButton = pairForm.querySelector("button");
+const pairStatus = document.getElementById("pair-status");
 const units = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 1 });
 let items = [];
+let paired = false;
+let loading = false;
 
 function size(bytes) {
   if (bytes < 1000) return `${bytes} B`;
@@ -59,32 +66,87 @@ function render() {
 }
 
 async function load() {
+  if (loading) return;
+  loading = true;
   refresh.disabled = true;
-  searchRow.hidden = true;
-  files.hidden = true;
-  files.replaceChildren();
-  items = [];
-  message("Conectando ao PC…");
   try {
     const response = await fetch("/api/files", {
       cache: "no-store",
       credentials: "same-origin",
     });
     if (response.status === 401) {
-      message("Abra um link de pareamento novo gerado no SkipSharer do PC.");
-    } else if (response.ok) {
-      items = await response.json();
+      paired = false;
+      items = [];
+      search.value = "";
       render();
+      title.textContent = "Parear este aparelho";
+      refresh.hidden = true;
+      pairForm.hidden = false;
+      message("");
+    } else if (response.ok) {
+      const next = await response.json();
+      const changed =
+        items.length !== next.length ||
+        next.some(
+          (item, index) =>
+            item.id !== items[index].id ||
+            item.name !== items[index].name ||
+            item.size !== items[index].size,
+        );
+      pairForm.hidden = true;
+      pin.value = "";
+      title.textContent = "Arquivos compartilhados";
+      refresh.hidden = false;
+      items = next;
+      if (changed || !paired || !status.hidden) render();
+      paired = true;
     } else {
+      refresh.hidden = false;
       message("A biblioteca está indisponível. Tente atualizar em instantes.");
     }
   } catch {
+    refresh.hidden = false;
     message("Sem conexão com o PC. Confira a rede e toque em Atualizar.");
   } finally {
+    loading = false;
     refresh.disabled = false;
   }
 }
 
+pairForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  pairButton.disabled = true;
+  pairStatus.textContent = "";
+  try {
+    const response = await fetch("/pair", {
+      headers: { "X-SkipSharer-PIN": pin.value },
+      cache: "no-store",
+      credentials: "same-origin",
+      mode: "same-origin",
+    });
+    if (response.status === 204) {
+      await load();
+      if (paired) title.focus();
+    } else if (response.status === 401) {
+      pairStatus.textContent =
+        "Código inválido ou indisponível. Confira os dígitos ou gere um novo no PC.";
+      pin.select();
+    } else {
+      pairStatus.textContent = "Não foi possível parear. Tente em instantes.";
+    }
+  } catch {
+    pairStatus.textContent = "Sem conexão com o PC. Confira a rede.";
+  } finally {
+    pairButton.disabled = false;
+  }
+});
+
 search.addEventListener("input", render);
 refresh.addEventListener("click", load);
 window.addEventListener("pageshow", load);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && paired) void load();
+});
+window.setInterval(() => {
+  if (!document.hidden && paired) void load();
+}, 10_000);

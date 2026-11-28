@@ -12,6 +12,8 @@ use skipsharer_core::{
 };
 use uuid::Uuid;
 
+use crate::secrets::Secrets;
+
 const MAX_ITEMS: usize = 5_000;
 
 /// Metadata available to the desktop and to authorized LAN clients.
@@ -50,6 +52,7 @@ pub struct LocalItem {
 #[derive(Clone, Default)]
 pub struct Library {
     entries: Arc<Mutex<Vec<Entry>>>,
+    pub(crate) secrets: Arc<Secrets>,
 }
 
 /// A local administration operation failed.
@@ -59,6 +62,10 @@ pub enum LibraryError {
     File(WindowsFileError),
     /// The maximum number of entries is already registered.
     Full,
+    /// The selected file already belongs to a different sharing mode.
+    SharingConflict,
+    /// A secret delivery is still active.
+    SecretActive,
     /// The library or its worker is unavailable.
     Unavailable,
 }
@@ -68,6 +75,10 @@ impl fmt::Display for LibraryError {
         formatter.write_str(match self {
             Self::File(error) => return error.fmt(formatter),
             Self::Full => "a biblioteca atingiu o limite de itens",
+            Self::SharingConflict => {
+                "remova o arquivo do compartilhamento atual antes de mudar para outro modo"
+            }
+            Self::SecretActive => "conclua ou cancele o envio secreto atual primeiro",
             Self::Unavailable => "a biblioteca está indisponível",
         })
     }
@@ -80,12 +91,16 @@ impl Library {
     /// # Errors
     /// Returns an error when validation or registration fails.
     pub async fn add_file(&self, input: String) -> Result<SharedItem, LibraryError> {
-        let (path, metadata) = tokio::task::spawn_blocking(move || ShareablePath::register(&input))
-            .await
-            .map_err(|_| LibraryError::Unavailable)?
-            .map_err(LibraryError::File)?;
+        let (path, metadata) = register(input).await?;
         let key = path.dedup_key();
         let mut entries = self.entries()?;
+        if self
+            .secrets
+            .contains(&key)
+            .ok_or(LibraryError::Unavailable)?
+        {
+            return Err(LibraryError::SharingConflict);
+        }
         if let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) {
             entry.item.size = metadata.len();
             entry.status = ShareStatus::Active;
@@ -114,6 +129,23 @@ impl Library {
             shared: true,
         });
         Ok(item)
+    }
+
+    /// Registers a file for a separate, in-memory secret delivery.
+    /// # Errors
+    /// Returns an error for an invalid file, a sharing conflict, or an active secret.
+    pub async fn create_secret(&self, input: String) -> Result<(), LibraryError> {
+        let (path, _) = register(input).await?;
+        let key = path.dedup_key();
+        let entries = self.entries()?;
+        if entries.iter().any(|entry| entry.key == key) {
+            return Err(LibraryError::SharingConflict);
+        }
+        self.secrets
+            .create(path, key)
+            .ok_or(LibraryError::Unavailable)?
+            .then_some(())
+            .ok_or(LibraryError::SecretActive)
     }
 
     /// Removes an entry and leaves its file on disk.
@@ -203,4 +235,11 @@ impl Library {
     fn entries(&self) -> Result<MutexGuard<'_, Vec<Entry>>, LibraryError> {
         self.entries.lock().map_err(|_| LibraryError::Unavailable)
     }
+}
+
+async fn register(input: String) -> Result<(ShareablePath, Metadata), LibraryError> {
+    tokio::task::spawn_blocking(move || ShareablePath::register(&input))
+        .await
+        .map_err(|_| LibraryError::Unavailable)?
+        .map_err(LibraryError::File)
 }
