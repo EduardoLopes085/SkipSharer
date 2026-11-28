@@ -1,0 +1,164 @@
+use std::{
+    error::Error,
+    fmt,
+    fs::Metadata,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use serde::Serialize;
+use skipsharer_core::{
+    ShareStatus,
+    paths::{ShareablePath, WindowsFileError},
+};
+use uuid::Uuid;
+
+const MAX_ITEMS: usize = 5_000;
+
+/// Metadata available to the desktop and to authorized LAN clients.
+#[derive(Clone, Debug, Serialize)]
+pub struct SharedItem {
+    /// Identifier used by the download route.
+    pub id: Uuid,
+    /// File name without its directory.
+    pub name: String,
+    /// Last known length in bytes.
+    pub size: u64,
+    /// Safe MIME type for the download.
+    pub mime: &'static str,
+    /// Whether a thumbnail is available.
+    pub thumb: bool,
+}
+
+struct Entry {
+    item: SharedItem,
+    path: ShareablePath,
+    key: String,
+    status: ShareStatus,
+}
+
+/// The local library, retained across LAN server restarts within the same process.
+#[derive(Clone, Default)]
+pub struct Library {
+    entries: Arc<Mutex<Vec<Entry>>>,
+}
+
+/// A local administration operation failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryError {
+    /// The chosen file failed validation.
+    File(WindowsFileError),
+    /// The maximum number of entries is already registered.
+    Full,
+    /// The library or its worker is unavailable.
+    Unavailable,
+}
+
+impl fmt::Display for LibraryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::File(error) => return error.fmt(formatter),
+            Self::Full => "a biblioteca atingiu o limite de itens",
+            Self::Unavailable => "a biblioteca está indisponível",
+        })
+    }
+}
+
+impl Error for LibraryError {}
+
+impl Library {
+    /// Registers a manually selected file. A duplicate keeps its original ID.
+    /// # Errors
+    /// Returns an error when validation or registration fails.
+    pub async fn add_file(&self, input: String) -> Result<SharedItem, LibraryError> {
+        let (path, metadata) = tokio::task::spawn_blocking(move || ShareablePath::register(&input))
+            .await
+            .map_err(|_| LibraryError::Unavailable)?
+            .map_err(LibraryError::File)?;
+        let key = path.dedup_key();
+        let mut entries = self.entries()?;
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) {
+            entry.item.size = metadata.len();
+            entry.status = ShareStatus::Active;
+            return Ok(entry.item.clone());
+        }
+        if entries.len() == MAX_ITEMS {
+            return Err(LibraryError::Full);
+        }
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| LibraryError::Unavailable)?;
+        let item = SharedItem {
+            id: uuid::Builder::from_random_bytes(random).into_uuid(),
+            name: path.display_name().to_owned(),
+            size: metadata.len(),
+            mime: "application/octet-stream",
+            thumb: false,
+        };
+        if entries.iter().any(|entry| entry.item.id == item.id) {
+            return Err(LibraryError::Unavailable);
+        }
+        entries.push(Entry {
+            item: item.clone(),
+            path,
+            key,
+            status: ShareStatus::Active,
+        });
+        Ok(item)
+    }
+
+    /// Removes an entry and leaves its file on disk.
+    /// # Errors
+    /// Returns an error if the library is unavailable.
+    pub fn remove(&self, id: Uuid) -> Result<bool, LibraryError> {
+        let mut entries = self.entries()?;
+        let size = entries.len();
+        entries.retain(|entry| entry.item.id != id);
+        Ok(entries.len() != size)
+    }
+
+    /// Returns active entries in reverse order of registration.
+    /// # Errors
+    /// Returns an error if the library is unavailable.
+    pub fn list(&self) -> Result<Vec<SharedItem>, LibraryError> {
+        Ok(self
+            .entries()?
+            .iter()
+            .rev()
+            .filter(|entry| entry.status.is_eligible_for_listing())
+            .map(|entry| entry.item.clone())
+            .collect())
+    }
+
+    pub(crate) async fn open(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(SharedItem, std::fs::File, Metadata)>, LibraryError> {
+        let path = self
+            .entries()?
+            .iter()
+            .find(|entry| entry.item.id == id)
+            .map(|entry| entry.path.clone());
+        let Some(path) = path else { return Ok(None) };
+        let result = tokio::task::spawn_blocking(move || path.open())
+            .await
+            .map_err(|_| LibraryError::Unavailable)?;
+        let mut entries = self.entries()?;
+        let Some(entry) = entries.iter_mut().find(|entry| entry.item.id == id) else {
+            return Ok(None);
+        };
+        match result {
+            Ok((file, metadata)) => {
+                entry.status = ShareStatus::Active;
+                entry.item.size = metadata.len();
+                Ok(Some((entry.item.clone(), file, metadata)))
+            }
+            Err(_) => {
+                entry.status = ShareStatus::Missing;
+                Ok(None)
+            }
+        }
+    }
+
+    fn entries(&self) -> Result<MutexGuard<'_, Vec<Entry>>, LibraryError> {
+        self.entries.lock().map_err(|_| LibraryError::Unavailable)
+    }
+}

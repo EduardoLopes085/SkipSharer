@@ -3,3 +3,7 @@
 SkipSharer compartilha arquivos escolhidos no PC com um navegador na LAN. A primeira plataforma é Windows. A especificação está em [FEATURES.md](../FEATURES.md), as decisões em [DECISIONS.md](../DECISIONS.md) e as invariantes em [SECURITY.md](../SECURITY.md).
 
 A CI compartilha a verificação local de `just check` e ativa os gates de Rust e npm quando seus manifests e lockfiles existem. A entrega Windows gera um rascunho revisável no GitHub Releases. [CI e entrega](CI-CD.md)
+
+O primeiro membro do workspace é `skipsharer-core` em `crates/core/`. A biblioteca modela o estado de disponibilidade do item e deixa a revalidação no disco para a camada de acesso a arquivos.
+
+No Windows, `ShareablePath` verifica o tipo e o destino canônico no próprio handle usado para leitura. `skipsharer-server` oferece biblioteca e ciclo de vida locais e expõe apenas pareamento, listagem e download por HTTP.

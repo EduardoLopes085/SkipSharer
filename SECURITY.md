@@ -64,7 +64,7 @@ Se o formulário estiver indisponível, abra uma issue pedindo um canal privado 
 |---|---|
 | S-401 | **Servir só por ID.** O cliente nunca envia caminho, nome de arquivo ou pasta que seja usado para abrir algo. Não existe rota "servir pasta" (sem `ServeDir` sobre diretório do usuário) |
 | S-402 | Caminhos são validados **uma vez**, na adição (`ShareablePath`), e revalidados na abertura. O resto do código só aceita `ShareablePath` |
-| S-403 | Canonicalizar com `dunce::canonicalize`; rejeitar: UNC (`\\server\share`, `\\?\UNC\…`), device paths (`\\.\`), nomes reservados (`CON, PRN, AUX, NUL, COM1–9, LPT1–9`, com ou sem extensão), ADS (`arquivo:stream`, `::$DATA`), componente com ponto ou espaço no fim, caracteres de controle |
+| S-403 | Obter o caminho canônico no próprio handle e simplificar sua representação com `dunce::simplified`; rejeitar: UNC (`\\server\share`, `\\?\UNC\…`), device paths (`\\.\`), nomes reservados (`CON, PRN, AUX, NUL, COM1–9, LPT1–9`, com ou sem extensão), ADS (`arquivo:stream`, `::$DATA`), componente com ponto ou espaço no fim, caracteres de controle |
 | S-404 | **Abrir primeiro, checar depois** (anti-TOCTOU): abrir o arquivo, obter `metadata()` **do handle**, exigir arquivo comum (não diretório, não dispositivo, não pipe), então servir. Rejeitar symlink/junction que saia do local original quando o item veio de watch |
 | S-405 | No Windows abrir com compartilhamento de leitura (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` via `OpenOptionsExt::share_mode`) para não travar o arquivo do usuário; liberar o handle ao cancelar |
 | S-406 | Watch: ignorar symlinks, junctions e reparse points; limite de profundidade e de itens; não seguir para fora da pasta raiz |

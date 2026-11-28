@@ -5,7 +5,7 @@ Especificação comportamental. Cada funcionalidade diz **o que faz**, **como se
 Legenda: **[MVP]** primeira versão usável · **[V1]** versão 1.0 · **[Futuro]** não implementar ainda.
 IDs (`F-xxx`) são estáveis e usados em `TASKS.md` e nos testes. Regras de segurança (`S-xxx`) estão em `SECURITY.md`.
 
-Esta especificação descreve **comportamento**, não tecnologia de interface. A camada de apresentação (hoje Tauri + React; ver `DECISIONS.md` O-011) é trocável sem alterar nada abaixo.
+Esta especificação descreve **comportamento**, não tecnologia de interface. A camada de apresentação (Tauri + React; ver `DECISIONS.md` D-015) é trocável sem alterar nada abaixo.
 
 ---
 
@@ -65,7 +65,7 @@ Regras de inicialização: a janela aparece **antes** de qualquer varredura de p
 **O que faz:** transforma um caminho bruto em `ShareablePath` ou recusa com motivo (enum).
 **Aceita:** caminho absoluto de arquivo comum, existente, legível.
 **Recusa (cada um com teste):** relativo; `..`; diretório; dispositivo/pipe; UNC (`\\srv\x`, `\\?\UNC\…`); caminho de dispositivo (`\\.\`); nome reservado do Windows (`CON, PRN, AUX, NUL, COM1-9, LPT1-9`, com ou sem extensão); fluxo alternativo (`a.txt:x`, `::$DATA`); componente terminando em ponto ou espaço; caracteres de controle; vazio.
-**Comportamento:** canonicaliza (`dunce`, sem prefixo `\\?\`); revalida na adição **e** toda vez que for abrir para servir.
+**Comportamento:** obtém o destino canônico pelo handle e usa `dunce` para simplificar o prefixo quando seguro. Revalida na adição **e** toda vez que for abrir para servir.
 **NÃO deve:** confiar em validação feita pela interface; aceitar o caminho "porque o usuário escolheu no seletor"; seguir symlink/junction silenciosamente para fora do local original em itens de watch; lançar `panic` em qualquer entrada.
 **Aviso (não bloqueio):** pastas sensíveis (`C:\Windows`, `AppData`, `.ssh`, perfis de navegador, cofres de senha) pedem confirmação explícita do usuário.
 **Aceite:** todos os casos acima nos testes; teste de propriedade: nenhuma string arbitrária causa panic.
@@ -211,7 +211,7 @@ Interface de rede, porta, exigir pareamento, validade padrão do secreto, limite
 Configuração em `config.json` com as mesmas regras de F-104 (atômico, validado, versionado).
 
 ### F-407 · Bandeja e ciclo de vida da janela [MVP]
-**Comportamento:** fechar a janela (X) **destrói a janela/webview** e mantém o app vivo na bandeja com o servidor rodando. Clique na bandeja reabre. Menu: Abrir, Pausar compartilhamento, Sair. "Pausar" derruba o servidor (nada escutando) e sinaliza visualmente.
+**Comportamento:** fechar a janela (X) **destrói a janela/webview** e mantém o app vivo na bandeja com o servidor rodando. Clique na bandeja reabre. O menu de contexto oferece Abrir, Pausar compartilhamento, Configurações, Reiniciar e Encerrar. Configurações abre essa seção da janela. Reiniciar encerra a instância de forma graciosa antes de iniciar outra. "Pausar" derruba o servidor (nada escutando) e sinaliza visualmente.
 **NÃO deve:** manter a webview oculta em memória; deixar o app sem ícone na bandeja; usar CPU para animar o ícone.
 
 ### F-408 · Progresso de downloads [V1]

@@ -1,0 +1,21 @@
+[package]
+name = "skipsharer-server"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["json"] }
+base64 = "=0.23.1"
+getrandom = "=0.4.3"
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+skipsharer-core = { path = "../core" }
+subtle = "=2.6.1"
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "=0.7.20", features = ["io"] }
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+
+[lints]
+workspace = true

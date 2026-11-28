@@ -1,0 +1,13 @@
+[package]
+name = "skipsharer-core"
+version = "0.1.0"
+edition.workspace = true
+description = "Core domain logic for SkipSharer"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+dunce = "=1.0.5"
+skipsharer-windows-file = { path = "../windows-file" }
+
+[lints]
+workspace = true
