@@ -12,7 +12,17 @@ Esta especificação descreve **comportamento**, não tecnologia de interface. A
 ## 0. Produto
 
 ### 0.1 O que é
-App desktop (Windows primeiro, Linux depois) que serve arquivos escolhidos do PC para o navegador do celular na mesma rede Wi-Fi. Gratuito, código aberto, 100% local.
+App desktop (Windows primeiro, Linux depois) que serve arquivos para serem escolhidos e compartilhados entre PC e outros aparelhos através de um link que deve ser acessado pelo navegador de outro aparelho na mesma rede Wi-Fi. Gratuito, código aberto, 100% local.
+
+### 0.1b Como funciona (visão de ponta a ponta)
+1. O usuário abre o app no PC (a janela é a **UI desktop**) e adiciona arquivos ou pastas. Cada arquivo vira um **item** guardado no **histórico** (nome + caminho, data de compartilhamento, tipo e outras descrições em JSON). O histórico persiste: o arquivo pode ser compartilhado de novo depois, sem escolher outra vez. O desktop é responsável por manter a comunicação na LAN funcionando. 
+2. O app sobe, no mesmo processo, um **servidor HTTP na LAN**, no IP privado do PC e numa porta fixa, por exemplo `http://192.168.0.15:4440/`. Importante: o celular **não** consegue usar `localhost` (isso aponta para o próprio celular); o app mostra o endereço com o IP real do PC, em QR e em texto.
+3. O celular ou outro dispositivo abre esse endereço no navegador (pareando por QR, F-207) e vê a **página de compartilhamento** (frontend do celular, `web/`): uma biblioteca com os itens que estão sendo compartilhados. Tocar em um item inicia o download. Essa página também deve ter a função de enviar um ítem para o desktop que é responsável pela aplicação.
+4. Vários aparelhos podem baixar ao mesmo tempo; downloads interrompidos retomam.
+5. Há um modo **secreto** à parte: link de uso único para um aparelho, que não entra no histórico nem na biblioteca, o compartilhamento será feito através de um QR CODE gerado internamente que deve ser lido pelo celular e autorizará o download, outra opção para que funcione para desktops de uma mesma rede seria gerar um ítem anônimo que solicita um código, esse código é gerado pelo aparelho que detem o ítem. 
+6. Há **dois frontends independentes**: a UI desktop (administra, fala com o Rust por IPC) e a página do celular (só lê, baixa, fala com o servidor por HTTP e envia arquivos). Ambos usam os mesmos temas.
+
+**Histórico × compartilhando agora:** todo item fica no histórico; cada item tem o interruptor **Compartilhando / Pausado**. O celular só vê os itens `Compartilhando`. Itens novos entram como `Compartilhando`. Assim o usuário lembra de arquivos antigos sem expô-los. (Padrão proposto; confirmar com o dono do projeto fazendo sugestões de soluções.)
 
 ### 0.2 Não-objetivos (o agente NUNCA implementa isso)
 - Nada de nuvem, conta, login, telemetria, analytics, relatório de erro automático, verificação de licença ou qualquer chamada de rede para fora da LAN (a única exceção é o updater assinado, F-410, e somente se o usuário ativar).
@@ -56,7 +66,7 @@ Regras de inicialização: a janela aparece **antes** de qualquer varredura de p
 ## 1. Núcleo — itens e histórico
 
 ### F-101 · Item compartilhado [MVP]
-**O que é:** registro de um arquivo que o usuário quer compartilhar: `id` (UUID v4), `display_name`, `path` (validado), `size`, `mtime`, `mime`, `added_at`, `source` (`manual`|`watch`), `status` (`active`|`missing`).
+**O que é:** registro de um arquivo que o usuário quer compartilhar: `id` (UUID v4), `display_name`, `path` (validado), `size`, `mtime`, `mime`, `added_at`, `source` (`manual`|`watch`), `status` (`active`|`missing`), `shared` (bool: `Compartilhando`/`Pausado`; padrão `true`).
 **Comportamento:** o `id` nunca muda enquanto o item existir; `display_name` é o nome do arquivo (último componente) e é só texto de exibição.
 **NÃO deve:** usar o `id` como segredo; usar `display_name` para localizar arquivo; guardar conteúdo do arquivo; guardar hash por padrão.
 **Aceite:** round-trip serializar/desserializar sem perda; `id` estável após reiniciar o app.
@@ -116,7 +126,7 @@ Máx. de itens (padrão 5.000), profundidade do watch, tamanho máx. do históri
 **Aceite:** sem interface privada → servidor desligado, UI explica; bind em IP público é recusado por teste.
 
 ### F-202 · Lista de arquivos `GET /api/files` [MVP]
-**Retorna:** `[{ id, name, size, mime, thumb: bool }]`, só itens `active`, ordenados por `added_at` desc.
+**Retorna:** `[{ id, name, size, mime, thumb: bool }]`, só itens `active` **e** `shared=true`, ordenados por `added_at` desc. Itens pausados não aparecem e `/download/{id}` deles responde igual a inexistente.
 **NÃO deve:** conter caminho, pasta, mtime absoluto, `source`, nem dados de itens secretos; aceitar parâmetros que alterem estado; paginar com offset caro (se houver paginação, por cursor, limite máx. por página).
 **Aceite:** varredura por regex na resposta não encontra separador de caminho nem o diretório do arquivo.
 
@@ -195,7 +205,7 @@ Expira por tempo total e por inatividade; botão "cancelar" na UI revoga na hora
 **NÃO deve:** adicionar pasta inteira sem o usuário pedir explicitamente "pasta observada"; congelar a UI com muitos arquivos (processa em lotes); aceitar arrastar de fonte que não seja arquivo.
 
 ### F-403 · Biblioteca [MVP]
-**Comportamento:** lista com nome, tamanho, tipo, status, miniatura (V1); busca por nome; ordenação; ações por item: copiar link, mostrar no Explorer, remover. QR da biblioteca sempre acessível. Lista virtualizada.
+**Comportamento:** lista com nome, tamanho, tipo, status, miniatura (V1); busca por nome; ordenação; ações por item: interruptor Compartilhando/Pausado, copiar link, mostrar no Explorer, remover. Filtro "Compartilhando agora" × "Todo o histórico". QR da biblioteca sempre acessível. Lista virtualizada.
 **NÃO deve:** mostrar o caminho completo por padrão (só no detalhe, sob clique); renderizar nome como HTML; recarregar a lista inteira a cada evento (atualização incremental); animar propriedades que causam layout (só `transform`/`opacity`); ignorar `prefers-reduced-motion`.
 **Estados:** vazio ("Arraste arquivos aqui"), carregando, erro, sem rede.
 

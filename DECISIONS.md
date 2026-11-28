@@ -30,10 +30,13 @@ Formato: `D-nnn · status · decisão · por quê · consequência`. Não reescr
 
 **D-013 · Docs para o agente: `AGENTS.md` curto na raiz + `AGENTS.md` aninhados + docs sob demanda.** Reduz tokens (carregar só o necessário).
 
+**D-014 · Pareamento inicial pelo link local de uso único.** O link expira e é trocado por um cookie de sessão. A administração fica no desktop. O QR poderá transportar o mesmo link.
+
+**D-015 · Tauri 2 e React para a primeira interface desktop.** O usuário aprovou a stack para Windows e a implementação direta em código. Medições de abertura e RAM seguem os critérios de `FEATURES.md`.
+
 ## Em aberto (decidir antes de implementar o item indicado)
 
 - **O-001 · Range:** usar `tower-http::ServeFile` (se suportar Range/If-Range corretamente) ou implementação própria em `range.rs`? **Fazer um spike com testes** (F-204) antes. Hipótese: própria, por causa de ETag customizado, cookie de dispositivo e secreto.
-- **O-002 · Autenticação do celular:** pareamento QR+cookie (recomendado) vs PIN vs sem autenticação na rede de confiança. Afeta F-207 e S-304.
 - **O-003 · HTTPS local** (certificado autoassinado/CA local) — F-212.
 - **O-004 · Licença:** MIT vs Apache-2.0 (ou dupla).
 - **O-005 · Assinatura de código do Windows** (SmartScreen).
@@ -41,5 +44,4 @@ Formato: `D-nnn · status · decisão · por quê · consequência`. Não reescr
 - **O-007 · Comportamento quando o arquivo some:** marcar ausente (padrão proposto) vs remover automaticamente.
 - **O-008 · mDNS (`skipsharer.local`)** — F-211.
 - **O-009 · Thumbnails de vídeo:** exigir FFmpeg do usuário, embutir, ou pular na V1.
-- **O-011 · Camada de apresentação:** Tauri + React (UI web, mais produtiva e bonita, custo de WebView2) vs UI nativa em Rust (Slint/egui/iced: abre mais rápido e usa menos RAM, UI menos "web", menos conhecida pelo agente). Núcleo e `FEATURES.md` independem dessa escolha. Decidir por **spike medido**: a mesma tela Biblioteca nas duas, medindo abertura, RAM (somando processos) e fluidez. Observação de licença: Slint é GPL-3.0 **ou** licença royalty-free **ou** comercial — conferir se combina com a licença que você escolher (O-004).
 - **O-010 · Chaves de configuração do Codex** (timeouts de ferramenta, MCP rust-analyzer, hooks) variam por versão: **verificar na documentação atual** antes de adotar.

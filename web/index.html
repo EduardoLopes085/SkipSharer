@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#eef1f7" />
+    <title>SkipSharer · Arquivos</title>
+    <link rel="stylesheet" href="/assets/mobile.css" />
+    <script src="/assets/mobile.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="identity">
+        <span aria-hidden="true" class="mark"></span>SkipSharer
+      </div>
+    </header>
+    <main>
+      <div class="heading">
+        <div>
+          <h1>Arquivos compartilhados</h1>
+          <p>Disponíveis neste PC pela rede local.</p>
+        </div>
+        <button type="button" id="refresh">Atualizar</button>
+      </div>
+      <section class="library" aria-label="Biblioteca">
+        <div class="search-row" id="search-row" hidden>
+          <label for="search">Buscar arquivos</label>
+          <input
+            id="search"
+            type="search"
+            autocomplete="off"
+            placeholder="Buscar por nome"
+          />
+          <p id="count" aria-live="polite"></p>
+        </div>
+        <p id="status" class="message" role="status">Conectando ao PC…</p>
+        <ul id="files" hidden></ul>
+        <noscript
+          ><p class="message">
+            Ative o JavaScript para carregar a lista de arquivos.
+          </p></noscript
+        >
+      </section>
+    </main>
+  </body>
+</html>

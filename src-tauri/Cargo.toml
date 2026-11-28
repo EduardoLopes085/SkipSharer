@@ -1,0 +1,24 @@
+[package]
+name = "skipsharer-desktop"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+default-run = "skipsharer"
+
+[[bin]]
+name = "skipsharer"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-build = "=2.7.6"
+
+[target.'cfg(windows)'.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+skipsharer-server = { path = "../crates/server" }
+tauri = { version = "=2.12.7", default-features = false, features = ["wry", "compression", "tray-icon"] }
+tauri-plugin-dialog = { version = "=2.8.4", default-features = false }
+tokio = { version = "=1.54.1", features = ["sync"] }
+uuid = "=1.29.3"
+
+[lints]
+workspace = true

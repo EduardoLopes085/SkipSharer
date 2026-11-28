@@ -11,6 +11,10 @@ allow = [
     "Zlib",
 ]
 
+[licenses.private]
+# Skip workspace packages that are not published to a Rust registry.
+ignore = true
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
