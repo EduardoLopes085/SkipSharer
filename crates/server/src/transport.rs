@@ -6,7 +6,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -17,6 +17,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -28,8 +29,9 @@ use tokio::{
 use crate::{
     lan::{can_bind, private_peer},
     library::Library,
-    routes::{self, HttpState, Peer},
-    sessions::Access,
+    routes::{self, HttpState, Peer, TransferMonitor},
+    secrets::{SecretInvite, Secrets, Transfer},
+    sessions::{Access, INVITE_TTL},
 };
 
 const GLOBAL_CONNECTIONS: usize = 32;
@@ -43,8 +45,20 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 pub struct LanServer {
     address: SocketAddr,
     access: Arc<Access>,
+    secrets: Arc<Secrets>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<io::Result<()>>,
+}
+
+/// A single-use pairing invitation shown on the desktop.
+#[derive(Serialize)]
+pub struct PairingInvite {
+    /// Six-digit PIN for entering on the library page.
+    pub pin: String,
+    /// Direct URL for sharing instead of typing a PIN.
+    pub link: String,
+    /// Lifetime of the invitation, in seconds.
+    pub expires_in: u64,
 }
 
 /// A server lifecycle operation failed.
@@ -94,6 +108,8 @@ impl LanServer {
             .local_addr()
             .map_err(|error| ServerError::Bind(error.kind()))?;
         let access = Arc::new(Access::default());
+        let secrets = Arc::clone(&library.secrets);
+        secrets.cancel().ok_or(ServerError::Unavailable)?;
         let router = routes::router(HttpState {
             bind: address,
             library,
@@ -105,6 +121,7 @@ impl LanServer {
         Ok(Self {
             address,
             access,
+            secrets,
             stop,
             task,
         })
@@ -124,11 +141,22 @@ impl LanServer {
     /// # Errors
     /// Returns an error when the server or its credential store is unavailable.
     pub fn pairing_link(&self) -> Result<String, ServerError> {
+        Ok(self.pairing_invite()?.link)
+    }
+
+    /// Issues a pairing PIN and URL that can be redeemed once between them.
+    /// # Errors
+    /// Returns an error when the server or its credential store is unavailable.
+    pub fn pairing_invite(&self) -> Result<PairingInvite, ServerError> {
         if !self.is_running() {
             return Err(ServerError::Unavailable);
         }
-        let token = self.access.invite().ok_or(ServerError::Unavailable)?;
-        Ok(format!("http://{}/pair/{token}", self.address))
+        let invite = self.access.invite().ok_or(ServerError::Unavailable)?;
+        Ok(PairingInvite {
+            pin: invite.pin,
+            link: format!("http://{}/pair/{}", self.address, invite.token),
+            expires_in: INVITE_TTL.as_secs(),
+        })
     }
 
     /// Revokes existing device sessions and unused pairing links.
@@ -141,15 +169,33 @@ impl LanServer {
             .ok_or(ServerError::Unavailable)
     }
 
+    /// Returns the secret delivery currently available at this address.
+    /// # Errors
+    /// Returns an error if the secret store is unavailable.
+    pub fn secret_invite(&self) -> Result<Option<SecretInvite>, ServerError> {
+        self.secrets
+            .invite(&format!("http://{}", self.address))
+            .ok_or(ServerError::Unavailable)
+    }
+
+    /// Cancels the active secret delivery, if any.
+    /// # Errors
+    /// Returns an error if the secret store is unavailable.
+    pub fn cancel_secret(&self) -> Result<(), ServerError> {
+        self.secrets.cancel().ok_or(ServerError::Unavailable)
+    }
+
     /// Stops accepting connections and waits for active connections to close.
     /// # Errors
     /// Returns an error if the server task failed.
     pub async fn stop(self) -> Result<(), ServerError> {
+        let cancelled = self.cancel_secret();
         drop(self.stop);
         self.task
             .await
             .map_err(|_| ServerError::Unavailable)?
-            .map_err(|_| ServerError::Unavailable)
+            .map_err(|_| ServerError::Unavailable)?;
+        cancelled
     }
 }
 
@@ -198,15 +244,7 @@ async fn run_listener(
                 let router = router.clone().layer(Extension(Peer(peer)));
                 connections.spawn(async move {
                     let _permit = permit;
-                    let result = http1::Builder::new()
-                        .keep_alive(false)
-                        .max_headers(32)
-                        .max_buf_size(16 * 1024)
-                        .header_read_timeout(HEADER_TIMEOUT)
-                        .timer(TokioTimer::new())
-                        .serve_connection(TokioIo::new(WriteTimeout { socket, waiting: None }), TowerToHyperService::new(router))
-                        .await;
-                    drop(result);
+                    serve(socket, router).await;
                 });
             }
         }
@@ -222,6 +260,45 @@ async fn run_listener(
         connections.shutdown().await;
     }
     Ok(())
+}
+
+async fn serve(socket: TcpStream, router: Router) {
+    let (send, mut receive) = oneshot::channel::<Transfer>();
+    let router = router.layer(Extension(Arc::new(TransferMonitor(Mutex::new(Some(send))))));
+    let connection = http1::Builder::new()
+        .keep_alive(false)
+        .max_headers(32)
+        .max_buf_size(16 * 1024)
+        .header_read_timeout(HEADER_TIMEOUT)
+        .timer(TokioTimer::new())
+        .serve_connection(
+            TokioIo::new(WriteTimeout {
+                socket,
+                waiting: None,
+            }),
+            TowerToHyperService::new(router),
+        );
+    tokio::pin!(connection);
+    tokio::select! {
+        transfer = &mut receive => {
+            if let Ok(transfer) = transfer {
+                let delivered = tokio::select! {
+                    biased;
+                    () = transfer.cancelled() => false,
+                    result = &mut connection => result.is_ok(),
+                };
+                transfer.finish(delivered);
+            } else {
+                drop(connection.await);
+            }
+        }
+        result = &mut connection => {
+            // A short response can finish in the same poll that registers its transfer.
+            if let Ok(transfer) = receive.try_recv() {
+                transfer.finish(result.is_ok());
+            }
+        }
+    }
 }
 
 struct WriteTimeout {
@@ -308,6 +385,26 @@ mod tests {
         })
     }
 
+    async fn begin_download(
+        address: SocketAddr,
+        path: &str,
+        headers: &str,
+    ) -> io::Result<TcpStream> {
+        time::timeout(Duration::from_secs(3), async {
+            let mut socket = TcpStream::connect(address).await?;
+            socket
+                .write_all(format!("GET {path} HTTP/1.1\r\n{headers}\r\n").as_bytes())
+                .await?;
+            let mut beginning = [0; 12];
+            socket.read_exact(&mut beginning).await?;
+            if &beginning != b"HTTP/1.1 200" {
+                return Err(io::Error::other("download did not start"));
+            }
+            Ok(socket)
+        })
+        .await?
+    }
+
     #[tokio::test]
     async fn real_http_flow_requires_pairing_lists_downloads_and_stops()
     -> Result<(), Box<dyn Error>> {
@@ -363,7 +460,8 @@ mod tests {
         .await?;
         assert!(body.starts_with("HTTP/1.1 400"));
 
-        let link = server.pairing_link()?;
+        let first = server.pairing_invite()?;
+        let link = first.link;
         let pair_path = link
             .strip_prefix(&format!("http://{address}"))
             .ok_or("invalid test link")?;
@@ -378,6 +476,83 @@ mod tests {
         let headers = format!("{host}Cookie: {cookie}\r\n");
         let used = request(address, "GET", pair_path, &host).await?;
         assert!(used.starts_with("HTTP/1.1 401"));
+        let used_pin = format!("{host}X-SkipSharer-PIN: {}\r\n", first.pin);
+        assert!(
+            request(address, "GET", "/pair", &used_pin)
+                .await?
+                .starts_with("HTTP/1.1 401")
+        );
+        let second = server.pairing_invite()?;
+        let pin = format!("{host}X-SkipSharer-PIN: {}\r\n", second.pin);
+        let paired = request(address, "GET", "/pair", &pin).await?;
+        assert!(paired.starts_with("HTTP/1.1 204"));
+        let (other_cookie, _) = header(&paired, "set-cookie")
+            .and_then(|value| value.split_once(';'))
+            .ok_or("missing session cookie")?;
+        let other = format!("{host}Cookie: {other_cookie}\r\n");
+        assert_ne!(cookie, other_cookie);
+        assert!(library.create_secret(path.to_owned()).await.is_err());
+
+        let secret_file = directory.join("só para o destinatário.txt");
+        fs::write(&secret_file, b"entrega secreta")?;
+        library
+            .create_secret(
+                secret_file
+                    .to_str()
+                    .ok_or("test path is not Unicode")?
+                    .to_owned(),
+            )
+            .await?;
+        assert!(
+            library
+                .add_file(secret_file.to_string_lossy().into_owned())
+                .await
+                .is_err()
+        );
+        let secret = server.secret_invite()?.ok_or("missing secret")?;
+        let invitation = secret
+            .link
+            .as_deref()
+            .and_then(|link| link.strip_prefix(&format!("http://{address}")))
+            .ok_or("invalid secret link")?;
+        let refused = request(address, "GET", "/secret/download", &headers).await?;
+        assert!(refused.starts_with("HTTP/1.1 404"));
+        let list = request(address, "GET", "/api/files", &other).await?;
+        assert!(!list.contains(&secret.name));
+        let claim = request(address, "GET", invitation, &host).await?;
+        assert!(claim.starts_with("HTTP/1.1 303"));
+        assert_eq!(header(&claim, "location"), Some("/secret"));
+        let reclaimed = request(address, "GET", invitation, &other).await?;
+        assert!(reclaimed.starts_with("HTTP/1.1 404"));
+        assert_eq!(
+            reclaimed.split_once("\r\n\r\n").map(|(_, body)| body),
+            refused.split_once("\r\n\r\n").map(|(_, body)| body)
+        );
+        let (secret_cookie, _) = header(&claim, "set-cookie")
+            .and_then(|value| value.split_once(';'))
+            .ok_or("missing secret cookie")?;
+        let recipient = format!("{host}Cookie: {secret_cookie}\r\n");
+        assert!(
+            request(address, "GET", "/api/files", &recipient)
+                .await?
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(
+            request(address, "GET", "/secret", &recipient)
+                .await?
+                .contains("Baixar arquivo")
+        );
+        assert!(
+            request(address, "GET", "/secret/download", &recipient)
+                .await?
+                .ends_with("\r\n\r\nentrega secreta")
+        );
+        assert!(
+            request(address, "GET", "/secret/download", &recipient)
+                .await?
+                .starts_with("HTTP/1.1 404")
+        );
+        fs::remove_file(secret_file)?;
 
         let list = request(address, "GET", "/api/files", &headers).await?;
         assert!(list.starts_with("HTTP/1.1 200"));
@@ -401,18 +576,61 @@ mod tests {
         );
         assert!(download.ends_with("\r\n\r\narquivo de teste"));
 
+        // Publish another file while both browsers are already paired.
+        let added = directory.join("segundo.txt");
+        fs::write(&added, b"segundo arquivo")?;
+        let added_item = library
+            .add_file(added.to_str().ok_or("test path is not Unicode")?.to_owned())
+            .await?;
+        let added_path = format!("/download/{}", added_item.id);
+        let slow_file = directory.join("lento.bin");
+        fs::File::create(&slow_file)?.set_len(16 * 1024 * 1024)?;
+        let slow = library
+            .add_file(
+                slow_file
+                    .to_str()
+                    .ok_or("test path is not Unicode")?
+                    .to_owned(),
+            )
+            .await?;
+        let slow_socket =
+            begin_download(address, &format!("/download/{}", slow.id), &headers).await?;
+        for device in [&headers, &other] {
+            let list = request(address, "GET", "/api/files", device).await?;
+            assert!(list.contains(&item.name));
+            assert!(list.contains(&added_item.name));
+        }
+        let (one, two, three) = tokio::try_join!(
+            request(address, "GET", &target, &headers),
+            request(address, "GET", &target, &other),
+            request(address, "GET", &added_path, &other),
+        )?;
+        assert!(one.ends_with("\r\n\r\narquivo de teste"));
+        assert!(two.ends_with("\r\n\r\narquivo de teste"));
+        assert!(three.ends_with("\r\n\r\nsegundo arquivo"));
+        drop(slow_socket);
+        assert!(library.remove(slow.id)?);
+        fs::remove_file(slow_file)?;
+
         assert!(library.set_shared(item.id, false)?);
         assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
-        assert!(
-            request(address, "GET", "/api/files", &headers)
-                .await?
-                .ends_with("\r\n\r\n[]")
-        );
-        assert!(
-            request(address, "GET", &target, &headers)
-                .await?
-                .starts_with("HTTP/1.1 404")
-        );
+        for device in [&headers, &other] {
+            let list = request(address, "GET", "/api/files", device).await?;
+            assert!(!list.contains(&item.name));
+            assert!(list.contains(&added_item.name));
+            assert!(
+                request(address, "GET", &target, device)
+                    .await?
+                    .starts_with("HTTP/1.1 404")
+            );
+            assert!(
+                request(address, "GET", &added_path, device)
+                    .await?
+                    .ends_with("\r\n\r\nsegundo arquivo")
+            );
+        }
+        assert!(library.remove(added_item.id)?);
+        fs::remove_file(added)?;
         assert!(library.set_shared(item.id, true)?);
 
         fs::remove_file(&file)?;
@@ -444,6 +662,64 @@ mod tests {
         );
         server.stop().await?;
         assert!(TcpStream::connect(address).await.is_err());
+        fs::remove_file(file)?;
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_secret_can_resume_only_in_the_claiming_browser()
+    -> Result<(), Box<dyn Error>> {
+        let directory = env::temp_dir().join(format!("skipsharer-secret-{}", process::id()));
+        fs::create_dir_all(&directory)?;
+        let file = directory.join("private.bin");
+        let total = 16 * 1024 * 1024;
+        fs::File::create(&file)?.set_len(total)?;
+        let library = Library::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = LanServer::spawn(library.clone(), listener, Some)?;
+        let address = server.address();
+        let host = format!("Host: {address}\r\n");
+        library
+            .create_secret(file.to_str().ok_or("invalid test path")?.to_owned())
+            .await?;
+        let invite = server
+            .secret_invite()?
+            .and_then(|invite| invite.link)
+            .ok_or("missing invite")?;
+        let route = invite
+            .strip_prefix(&format!("http://{address}"))
+            .ok_or("invalid invite")?;
+        let claim = request(address, "GET", route, &host).await?;
+        let cookie = header(&claim, "set-cookie")
+            .and_then(|value| value.split_once(';'))
+            .map(|(cookie, _)| cookie)
+            .ok_or("missing recipient cookie")?;
+        let recipient = format!("{host}Cookie: {cookie}\r\n");
+        let mut download = begin_download(address, "/secret/download", &recipient).await?;
+        let mut part = vec![0; 65_536];
+        time::timeout(Duration::from_secs(3), download.read_exact(&mut part)).await??;
+        drop(download);
+
+        let outside = format!("{host}Range: bytes=1024-2047\r\n");
+        assert!(
+            request(address, "GET", "/secret/download", &outside)
+                .await?
+                .starts_with("HTTP/1.1 404")
+        );
+        let resume = format!("{recipient}Range: bytes=1024-2047\r\n");
+        let continued = request(address, "GET", "/secret/download", &resume).await?;
+        assert!(continued.starts_with("HTTP/1.1 206"));
+        let range = format!("bytes 1024-2047/{total}");
+        assert_eq!(header(&continued, "content-range"), Some(range.as_str()));
+        assert!(server.secret_invite()?.is_some());
+        server.cancel_secret()?;
+        assert!(
+            request(address, "GET", "/secret/download", &recipient)
+                .await?
+                .starts_with("HTTP/1.1 404")
+        );
+        server.stop().await?;
         fs::remove_file(file)?;
         fs::remove_dir(directory)?;
         Ok(())

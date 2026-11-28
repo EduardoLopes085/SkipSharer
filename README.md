@@ -1,6 +1,6 @@
 # SkipSharer
 
-**Compartilhe arquivos do Windows com o celular pela rede local.** Escolha os arquivos no PC, gere um link de pareamento e abra-o no navegador de outro aparelho conectado à mesma rede. O SkipSharer continua compartilhando pela bandeja do Windows quando você fecha a janela.
+**Compartilhe arquivos do Windows com vários aparelhos pela rede local.** Escolha os arquivos no PC e pareie os navegadores com um código de seis dígitos. O SkipSharer continua compartilhando pela bandeja do Windows quando você fecha a janela.
 
 [Rodar no Windows](#rodar-no-windows) · [Primeiro uso](#primeiro-uso) · [Solucionar problemas](#solucionar-problemas) · [Desenvolvimento](#desenvolvimento)
 
@@ -51,12 +51,14 @@ O primeiro comando instala as dependências da interface a partir do lockfile. O
 
 ## Primeiro uso
 
-1. **Escolha os arquivos.** Na **Biblioteca**, clique em **Adicionar arquivos** e selecione os arquivos no seletor do Windows. Use o controle **Compartilhando / Pausado** para controlar a visibilidade de cada item. **Remover** tira o item da biblioteca e preserva o arquivo no disco.
-2. **Ative a rede local.** Conecte o PC e o celular à mesma rede. Rode `ipconfig` no PowerShell e localize o **Endereço IPv4** do adaptador Wi-Fi ou Ethernet em uso. Em **Configurações**, informe esse IP, mantenha a porta padrão `8787` ou escolha outra e clique em **Iniciar compartilhamento**.
-3. **Pareie o celular.** No painel **Conectar celular**, escolha **Gerar link de pareamento** e **Copiar link**. Abra o endereço completo no navegador do celular em até **2 minutos**. O link é de uso único. Depois do pareamento, o navegador volta para a página da biblioteca.
-4. **Baixe os arquivos.** Use **Buscar arquivos** para localizar um item e toque em **Baixar**. Use **Atualizar** após adicionar, pausar ou remover arquivos no PC.
+1. **Escolha os arquivos.** Na **Biblioteca**, clique em **Adicionar arquivos**. Você pode selecionar vários de uma vez ou acrescentar mais depois. Os novos arquivos aparecem nos navegadores que já foram pareados. **Remover** tira o item da biblioteca e preserva o arquivo no disco.
+2. **Ative a rede local.** Conecte o PC e o celular à mesma rede. Em **Configurações**, confira o IPv4 preenchido automaticamente e a porta padrão `8787`. Você pode editar os dois antes de clicar em **Iniciar compartilhamento**. Se o IP ficar vazio, clique em **Detectar IP** ou consulte o **Endereço IPv4** do adaptador em uso com `ipconfig`.
+3. **Pareie cada aparelho.** No painel **Parear aparelho**, clique em **Gerar código**. Abra o endereço exibido no navegador do outro aparelho e digite o código de seis dígitos em até **2 minutos**. Cada código vale uma vez. Gere outro para cada navegador novo. **Usar o link de pareamento** oferece um atalho para copiar e enviar.
+4. **Baixe ou pause arquivos.** Os aparelhos pareados podem baixar arquivos ao mesmo tempo. Clique em **Pausar** na linha de um arquivo para ocultá-lo da lista e bloquear novos downloads dele. **Retomar** o disponibiliza de novo. A página aberta atualiza a lista automaticamente.
 
-Fechar a janela mantém o servidor na bandeja. Clique no ícone para reabrir a Biblioteca ou use o menu de contexto para **Pausar compartilhamento**, abrir **Configurações**, **Reiniciar** ou **Encerrar**. Use **Revogar acessos** no painel de conexão para desconectar os navegadores pareados.
+Para enviar um arquivo a um único destinatário, escolha **Envio secreto** na Biblioteca e envie o **Link exclusivo**. O primeiro navegador a abrir o link ganha acesso ao download. O arquivo fica fora da biblioteca. Você pode cancelar o envio no PC. O convite expira em até dez minutos.
+
+Fechar a janela mantém o servidor na bandeja. Clique no ícone para reabrir a Biblioteca ou use o menu de contexto para **Parar servidor LAN**, abrir **Configurações**, **Reiniciar** ou **Encerrar**. Use **Revogar acessos** no painel de pareamento para desconectar os navegadores da biblioteca.
 
 ## Solucionar problemas
 
@@ -97,6 +99,6 @@ cargo run --locked -p skipsharer-core --bin skipsharer-inspect -- (Resolve-Path 
 
 ## Segurança e contribuição
 
-O tráfego entre o PC e o navegador usa **HTTP sem criptografia**. Use redes locais confiáveis e compartilhe o link de pareamento somente com o destinatário. A administração de arquivos fica no desktop, e o navegador pareado recebe somente os dados necessários para listar e baixar. [Política de segurança e reporte privado](SECURITY.md)
+O tráfego entre o PC e o navegador usa **HTTP sem criptografia**. Use redes locais confiáveis e envie códigos e links exclusivos somente aos destinatários. A administração de arquivos fica no desktop, e o navegador pareado recebe somente os dados necessários para listar e baixar. [Política de segurança e reporte privado](SECURITY.md)
 
 Leia as orientações antes de abrir um pull request. O escopo, o design e o processo de distribuição têm documentação própria. A licença do SkipSharer segue em aberto em O-004. [Como contribuir](CONTRIBUTING.md) · [Especificação do produto](FEATURES.md) · [Design](DESIGN.md) · [CI/CD](docs/CI-CD.md) · [Decisões do projeto](DECISIONS.md#em-aberto-decidir-antes-de-implementar-o-item-indicado)

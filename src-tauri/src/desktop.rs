@@ -4,13 +4,13 @@ use std::{
 };
 
 use serde::Serialize;
-use skipsharer_server::{LanServer, Library, LocalItem};
+use skipsharer_server::{LanServer, Library, LocalItem, PairingInvite, SecretInvite};
 use tauri::{
     AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::{Semaphore, oneshot};
 use uuid::Uuid;
 
@@ -58,6 +58,7 @@ impl Desktop {
 struct Snapshot {
     items: Vec<LocalItem>,
     address: Option<String>,
+    secret: Option<SecretInvite>,
 }
 
 #[derive(Serialize)]
@@ -68,17 +69,29 @@ struct Selection {
 
 #[tauri::command]
 fn snapshot(desktop: State<'_, Desktop>) -> Result<Snapshot, String> {
+    let server = desktop.server()?;
+    let running = server.as_ref().filter(|server| server.is_running());
     Ok(Snapshot {
         items: desktop
             .library
             .list_local()
             .map_err(|error| error.to_string())?,
-        address: desktop
-            .server()?
-            .as_ref()
-            .filter(|server| server.is_running())
-            .map(|server| server.address().to_string()),
+        address: running.map(|server| server.address().to_string()),
+        secret: running
+            .map(LanServer::secret_invite)
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten(),
     })
+}
+
+#[tauri::command]
+async fn suggest_lan_ip() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(skipsharer_windows_network::suggest_ipv4)
+        .await
+        .map_err(|_| "Não foi possível detectar o endereço de rede.".to_owned())?
+        .map(|ip| ip.map(|address| address.to_string()))
+        .map_err(|_| "Não foi possível detectar o endereço de rede.".to_owned())
 }
 
 #[tauri::command]
@@ -97,16 +110,10 @@ async fn choose_files(app: AppHandle) -> Result<Selection, String> {
         errors: Vec::new(),
     };
     for file in files {
-        let path = match file
-            .into_path()
-            .ok()
-            .and_then(|path| path.into_os_string().into_string().ok())
-        {
-            Some(path) => path,
-            None => {
-                result
-                    .errors
-                    .push("O caminho do arquivo não é compatível.".to_owned());
+        let path = match selected_path(file) {
+            Ok(path) => path,
+            Err(error) => {
+                result.errors.push(error.to_owned());
                 continue;
             }
         };
@@ -115,6 +122,55 @@ async fn choose_files(app: AppHandle) -> Result<Selection, String> {
         }
     }
     Ok(result)
+}
+
+fn selected_path(file: FilePath) -> Result<String, &'static str> {
+    file.into_path()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or("O caminho do arquivo não é compatível.")
+}
+
+#[tauri::command]
+async fn choose_secret(app: AppHandle) -> Result<(), String> {
+    let (send, receive) = oneshot::channel();
+    app.dialog().file().pick_file(move |file| {
+        drop(send.send(file));
+    });
+    let Some(file) = receive
+        .await
+        .map_err(|_| "Não foi possível abrir o seletor de arquivos.")?
+    else {
+        return Ok(());
+    };
+    let desktop = app.state::<Desktop>();
+    let _lifecycle = desktop
+        .lifecycle
+        .acquire()
+        .await
+        .map_err(|_| SERVER_UNAVAILABLE.to_owned())?;
+    if !desktop
+        .server()?
+        .as_ref()
+        .is_some_and(LanServer::is_running)
+    {
+        return Err("Inicie o servidor LAN primeiro.".to_owned());
+    }
+    desktop
+        .library
+        .create_secret(selected_path(file)?)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn cancel_secret(desktop: State<'_, Desktop>) -> Result<(), String> {
+    desktop
+        .server()?
+        .as_ref()
+        .ok_or("O servidor LAN está parado.")?
+        .cancel_secret()
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -160,7 +216,7 @@ async fn start_server(app: AppHandle, ip: String, port: u16) -> Result<(), Strin
         .as_ref()
         .is_some_and(LanServer::is_running)
     {
-        return Err("Pause o compartilhamento antes de trocar o endereço.".to_owned());
+        return Err("Pare o servidor LAN antes de trocar o endereço.".to_owned());
     }
     let server = LanServer::start(desktop.library.clone(), SocketAddr::new(ip, port))
         .await
@@ -175,12 +231,12 @@ async fn stop_server(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn pairing_link(desktop: State<'_, Desktop>) -> Result<String, String> {
+fn pairing_invite(desktop: State<'_, Desktop>) -> Result<PairingInvite, String> {
     desktop
         .server()?
         .as_ref()
         .ok_or("Inicie o compartilhamento primeiro.")?
-        .pairing_link()
+        .pairing_invite()
         .map_err(|error| error.to_string())
 }
 
@@ -246,18 +302,20 @@ pub(crate) fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            suggest_lan_ip,
             choose_files,
+            choose_secret,
+            cancel_secret,
             remove_file,
             set_shared,
             start_server,
             stop_server,
-            pairing_link,
+            pairing_invite,
             revoke_devices
         ])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
-            let pause =
-                MenuItem::with_id(app, "pause", "Pausar compartilhamento", true, None::<&str>)?;
+            let pause = MenuItem::with_id(app, "pause", "Parar servidor LAN", true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Configurações", true, None::<&str>)?;
             let restart = MenuItem::with_id(app, "restart", "Reiniciar", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "exit", "Encerrar", true, None::<&str>)?;

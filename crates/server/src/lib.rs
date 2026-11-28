@@ -6,8 +6,10 @@
 mod lan;
 mod library;
 mod routes;
+mod secrets;
 mod sessions;
 mod transport;
 
 pub use library::{Library, LibraryError, LocalItem, SharedItem};
-pub use transport::{LanServer, ServerError};
+pub use secrets::SecretInvite;
+pub use transport::{LanServer, PairingInvite, ServerError};
