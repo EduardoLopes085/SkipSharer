@@ -4,6 +4,12 @@
 
 pub mod paths;
 
+/// Safe platform services provided by Windows.
+#[cfg(windows)]
+pub mod windows {
+    pub use skipsharer_windows_file::{protect_user_data, unprotect_user_data};
+}
+
 /// The last known availability of an item in the library.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShareStatus {

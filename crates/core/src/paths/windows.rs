@@ -52,6 +52,30 @@ impl ShareablePath {
         Ok((file, metadata))
     }
 
+    /// Restores an already registered path without trusting its current target.
+    ///
+    /// # Errors
+    /// Returns an error if the stored path or file name is invalid. Use
+    /// [`Self::open`] to verify the file still resolves to the registered path.
+    pub fn restore(input: &str) -> Result<Self, WindowsFileError> {
+        validate_windows_path_syntax(input).map_err(WindowsFileError::InvalidPath)?;
+        let canonical = PathBuf::from(input);
+        let display_name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(WindowsFileError::InvalidResolvedPath)?
+            .to_owned();
+        Ok(Self {
+            canonical,
+            display_name,
+        })
+    }
+
+    /// Returns the registered path for the desktop history.
+    pub fn stored_path(&self) -> &Path {
+        &self.canonical
+    }
+
     /// Returns only the final file name for a user-facing item.
     pub fn display_name(&self) -> &str {
         &self.display_name

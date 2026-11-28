@@ -23,8 +23,15 @@
         <button type="button" id="refresh" hidden>Atualizar</button>
       </div>
       <section class="library" aria-labelledby="title">
+        <div id="pair-start" class="pair-start" hidden>
+          <p>Pareie este navegador para acessar a biblioteca do PC.</p>
+          <button id="start-pairing" type="button">Iniciar pareamento</button>
+        </div>
         <form id="pair-form" hidden>
-          <p>No SkipSharer do PC, clique em <strong>Gerar código</strong>.</p>
+          <p>
+            No SkipSharer do PC, clique em <strong>Iniciar pareamento</strong> e
+            digite o código que aparece lá.
+          </p>
           <label for="pin">Código de seis dígitos</label>
           <input
             id="pin"

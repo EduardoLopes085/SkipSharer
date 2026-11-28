@@ -29,10 +29,8 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::{
-    lan::host_matches,
-    library::Library,
-    secrets::Transfer,
-    sessions::{Access, SESSION_TTL},
+    devices::SESSION_TTL, lan::host_matches, library::Library, secrets::Transfer, sessions::Access,
+    thumbnails::Thumbnails,
 };
 
 const SESSION_COOKIE: &str = "skipsharer_session";
@@ -45,6 +43,7 @@ pub(crate) struct HttpState {
     pub(crate) library: Library,
     pub(crate) access: Arc<Access>,
     pub(crate) downloads: Arc<Semaphore>,
+    pub(crate) thumbnails: Arc<Thumbnails>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +59,7 @@ pub(crate) fn router(state: HttpState) -> Router {
         .route("/pair", get(pair_pin))
         .route("/pair/{token}", get(pair))
         .route("/api/files", get(list))
+        .route("/thumb/{id}", get(thumbnail))
         .route("/download/{id}", get(download))
         .route("/secret", get(secret_page))
         .route("/secret/{token}", get(claim_secret))
@@ -145,7 +145,9 @@ async fn pair(
     Extension(peer): Extension<Peer>,
     Path(token): Path<String>,
 ) -> Response {
-    let Some(session) = state.access.pair(peer.0, &token) else {
+    let Ok(Some(session)) =
+        tokio::task::spawn_blocking(move || state.access.pair(peer.0, &token)).await
+    else {
         return unauthorized();
     };
     (
@@ -165,13 +167,19 @@ async fn pair_pin(
 ) -> Response {
     // A cross-origin browser request cannot set this header without CORS.
     let mut pins = headers.get_all("x-skipsharer-pin").iter();
-    let Some(pin) = pins.next().and_then(|value| value.to_str().ok()) else {
+    let Some(pin) = pins
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+    else {
         return unauthorized();
     };
     if pins.next().is_some() {
         return unauthorized();
     }
-    let Some(session) = state.access.pair_pin(peer.0, pin) else {
+    let Ok(Some(session)) =
+        tokio::task::spawn_blocking(move || state.access.pair_pin(peer.0, &pin)).await
+    else {
         return unauthorized();
     };
     (
@@ -195,6 +203,23 @@ async fn list(headers: HeaderMap, State(state): State<HttpState>) -> Response {
     match state.library.list() {
         Ok(items) => Json(items).into_response(),
         Err(_) => unavailable(),
+    }
+}
+
+async fn thumbnail(
+    headers: HeaderMap,
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Response {
+    if !paired(&headers, &state.access) {
+        return unauthorized();
+    }
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return not_found();
+    };
+    match state.thumbnails.get(&state.library, id).await {
+        Some(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        None => not_found(),
     }
 }
 

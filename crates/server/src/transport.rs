@@ -27,11 +27,12 @@ use tokio::{
 };
 
 use crate::{
+    devices::Devices,
     lan::{can_bind, private_peer},
     library::Library,
     routes::{self, HttpState, Peer, TransferMonitor},
     secrets::{SecretInvite, Secrets, Transfer},
-    sessions::{Access, INVITE_TTL},
+    sessions::{Access, INVITE_TTL, IssuedInvite},
 };
 
 const GLOBAL_CONNECTIONS: usize = 32;
@@ -59,6 +60,8 @@ pub struct PairingInvite {
     pub link: String,
     /// Lifetime of the invitation, in seconds.
     pub expires_in: u64,
+    /// Time left in this invitation's current lifetime.
+    pub remaining_ms: u64,
 }
 
 /// A server lifecycle operation failed.
@@ -90,24 +93,36 @@ impl LanServer {
     /// # Errors
     /// Returns an error if the IP is outside the LAN policy or the listener fails.
     pub async fn start(library: Library, address: SocketAddr) -> Result<Self, ServerError> {
+        Self::start_with_devices(library, Devices::default(), address).await
+    }
+
+    /// Starts the LAN server with the provided device authorizations.
+    /// # Errors
+    /// Returns an error if the address cannot be used or the server fails to start.
+    pub async fn start_with_devices(
+        library: Library,
+        devices: Devices,
+        address: SocketAddr,
+    ) -> Result<Self, ServerError> {
         if !can_bind(address) {
             return Err(ServerError::InvalidBindAddress);
         }
         let listener = bind_listener(address)
             .await
             .map_err(|error| ServerError::Bind(error.kind()))?;
-        Self::spawn(library, listener, private_peer)
+        Self::spawn(library, devices, listener, private_peer)
     }
 
     fn spawn(
         library: Library,
+        devices: Devices,
         listener: TcpListener,
         peer_policy: fn(IpAddr) -> Option<IpAddr>,
     ) -> Result<Self, ServerError> {
         let address = listener
             .local_addr()
             .map_err(|error| ServerError::Bind(error.kind()))?;
-        let access = Arc::new(Access::default());
+        let access = Arc::new(Access::new(devices));
         let secrets = Arc::clone(&library.secrets);
         secrets.cancel().ok_or(ServerError::Unavailable)?;
         let router = routes::router(HttpState {
@@ -115,6 +130,7 @@ impl LanServer {
             library,
             access: Arc::clone(&access),
             downloads: Arc::new(Semaphore::new(DOWNLOADS)),
+            thumbnails: Arc::default(),
         });
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(run_listener(listener, router, stopped, peer_policy));
@@ -152,11 +168,36 @@ impl LanServer {
             return Err(ServerError::Unavailable);
         }
         let invite = self.access.invite().ok_or(ServerError::Unavailable)?;
-        Ok(PairingInvite {
+        Ok(self.pairing_details(invite))
+    }
+
+    /// Returns the current invitation, rotating an expired or redeemed code when enabled.
+    /// # Errors
+    /// Returns an error when credentials cannot be read or regenerated.
+    pub fn current_pairing(&self) -> Result<Option<PairingInvite>, ServerError> {
+        self.access
+            .current_invite()
+            .map(|invite| invite.map(|invite| self.pairing_details(invite)))
+            .ok_or(ServerError::Unavailable)
+    }
+
+    /// Closes pairing and invalidates the current invitation.
+    /// # Errors
+    /// Returns an error when credentials cannot be updated.
+    pub fn close_pairing(&self) -> Result<(), ServerError> {
+        self.access
+            .close_pairing()
+            .then_some(())
+            .ok_or(ServerError::Unavailable)
+    }
+
+    fn pairing_details(&self, invite: IssuedInvite) -> PairingInvite {
+        PairingInvite {
             pin: invite.pin,
             link: format!("http://{}/pair/{}", self.address, invite.token),
             expires_in: INVITE_TTL.as_secs(),
-        })
+            remaining_ms: invite.remaining_ms,
+        }
     }
 
     /// Revokes existing device sessions and unused pairing links.
@@ -366,6 +407,16 @@ mod tests {
         path: &str,
         headers: &str,
     ) -> io::Result<String> {
+        String::from_utf8(request_bytes(address, method, path, headers).await?)
+            .map_err(io::Error::other)
+    }
+
+    async fn request_bytes(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+    ) -> io::Result<Vec<u8>> {
         time::timeout(Duration::from_secs(3), async {
             let mut socket = TcpStream::connect(address).await?;
             socket
@@ -373,7 +424,7 @@ mod tests {
                 .await?;
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await?;
-            String::from_utf8(response).map_err(io::Error::other)
+            Ok(response)
         })
         .await?
     }
@@ -418,7 +469,7 @@ mod tests {
         assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let server = LanServer::spawn(library.clone(), listener, Some)?;
+        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
         let page = request(address, "GET", "/", &host).await?;
@@ -609,10 +660,10 @@ mod tests {
         assert!(two.ends_with("\r\n\r\narquivo de teste"));
         assert!(three.ends_with("\r\n\r\nsegundo arquivo"));
         drop(slow_socket);
-        assert!(library.remove(slow.id)?);
+        assert!(library.remove(slow.id).await?);
         fs::remove_file(slow_file)?;
 
-        assert!(library.set_shared(item.id, false)?);
+        assert!(library.set_shared(item.id, false).await?);
         assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
         for device in [&headers, &other] {
             let list = request(address, "GET", "/api/files", device).await?;
@@ -629,9 +680,9 @@ mod tests {
                     .ends_with("\r\n\r\nsegundo arquivo")
             );
         }
-        assert!(library.remove(added_item.id)?);
+        assert!(library.remove(added_item.id).await?);
         fs::remove_file(added)?;
-        assert!(library.set_shared(item.id, true)?);
+        assert!(library.set_shared(item.id, true).await?);
 
         fs::remove_file(&file)?;
         assert!(
@@ -646,7 +697,7 @@ mod tests {
                 .await?
                 .ends_with("\r\n\r\nrestaurado")
         );
-        assert!(library.remove(item.id)?);
+        assert!(library.remove(item.id).await?);
         assert!(file.exists());
         assert!(
             request(address, "GET", &target, &headers)
@@ -668,6 +719,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_and_pairing_survive_restart_and_thumbnails_are_private()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let history = directory.path().join("history.json");
+        let devices_path = directory.path().join("devices.dat");
+        let picture = directory.path().join("photo.webp");
+        let paused = directory.path().join("paused.png");
+        let missing = directory.path().join("missing.jpg");
+        let invalid = directory.path().join("invalid.png");
+        let secret = directory.path().join("secret.txt");
+        let pixels = image::RgbImage::from_pixel(640, 320, image::Rgb([36, 78, 176]));
+        pixels.save(&picture)?;
+        pixels.save(&paused)?;
+        pixels.save(&missing)?;
+        fs::write(&invalid, b"not an image")?;
+        fs::write(&secret, b"private")?;
+        let path_text = |path: std::path::PathBuf| -> Result<String, Box<dyn Error>> {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "invalid fixture path".into())
+        };
+
+        let library = Library::load(history.clone())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = LanServer::spawn(
+            library.clone(),
+            Devices::load(devices_path.clone())?,
+            listener,
+            Some,
+        )?;
+        let inputs = [picture, paused, missing.clone(), invalid]
+            .into_iter()
+            .map(path_text)
+            .collect::<Result<_, _>>()?;
+        let items = library
+            .add_files(inputs)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let [picture, paused, missing_item, invalid] = items.as_slice() else {
+            return Err("fixture registration failed".into());
+        };
+        assert!(library.set_shared(paused.id, false).await?);
+        library.create_secret(path_text(secret)?).await?;
+
+        let address = server.address();
+        let host = format!("Host: {address}\r\n");
+        let pin = server.pairing_invite()?.pin;
+        let response = request(
+            address,
+            "GET",
+            "/pair",
+            &format!("{host}X-SkipSharer-PIN: {pin}\r\n"),
+        )
+        .await?;
+        let cookie = header(&response, "set-cookie")
+            .and_then(|value| value.split_once(';'))
+            .ok_or("no cookie")?
+            .0
+            .to_owned();
+        server.stop().await?;
+        fs::remove_file(&missing)?;
+
+        let library = Library::load(history)?;
+        assert_eq!(library.list_local()?.len(), 4);
+        let listener = TcpListener::bind(address).await?;
+        let server = LanServer::spawn(
+            library,
+            Devices::load(devices_path.clone())?,
+            listener,
+            Some,
+        )?;
+        assert!(server.secret_invite()?.is_none());
+        let paired = format!("{host}Cookie: {cookie}\r\n");
+        let listing = request(address, "GET", "/api/files", &paired).await?;
+        assert!(listing.starts_with("HTTP/1.1 200"));
+        assert!(listing.contains(&picture.id.to_string()) && listing.contains("\"thumb\":true"));
+        assert!(!listing.contains(&paused.id.to_string()));
+        assert!(!listing.contains(&missing_item.id.to_string()));
+        let thumbnail = format!("/thumb/{}", picture.id);
+        assert!(
+            request(address, "GET", &thumbnail, &host)
+                .await?
+                .starts_with("HTTP/1.1 401")
+        );
+        let bytes = request_bytes(address, "GET", &thumbnail, &paired).await?;
+        let separator = bytes
+            .windows(4)
+            .position(|slice| slice == b"\r\n\r\n")
+            .ok_or("invalid response")?;
+        let (head, body) = bytes
+            .split_at_checked(separator + 4)
+            .ok_or("invalid response")?;
+        assert_eq!(
+            header(std::str::from_utf8(head)?, "content-type"),
+            Some("image/png")
+        );
+        let preview = image::load_from_memory_with_format(body, image::ImageFormat::Png)?;
+        assert_eq!((preview.width(), preview.height()), (256, 128));
+        for item in [paused, missing_item, invalid] {
+            assert!(
+                request(address, "GET", &format!("/thumb/{}", item.id), &paired)
+                    .await?
+                    .starts_with("HTTP/1.1 404")
+            );
+        }
+        server.revoke_devices()?;
+        assert!(
+            request(address, "GET", "/api/files", &paired)
+                .await?
+                .starts_with("HTTP/1.1 401")
+        );
+        server.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_secret_can_resume_only_in_the_claiming_browser()
     -> Result<(), Box<dyn Error>> {
         let directory = env::temp_dir().join(format!("skipsharer-secret-{}", process::id()));
@@ -677,7 +845,7 @@ mod tests {
         fs::File::create(&file)?.set_len(total)?;
         let library = Library::default();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let server = LanServer::spawn(library.clone(), listener, Some)?;
+        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
         library

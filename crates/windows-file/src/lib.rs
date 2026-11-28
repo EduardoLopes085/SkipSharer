@@ -3,6 +3,10 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod credentials;
+
+pub use credentials::{protect_user_data, unprotect_user_data};
+
 use std::{
     ffi::OsString, fs::File, io, os::windows::ffi::OsStringExt, os::windows::io::AsRawHandle,
     path::PathBuf,
