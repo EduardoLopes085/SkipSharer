@@ -1,5 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { rememberTheme, themes, type Theme } from "./appearance";
 
 type Item = {
@@ -11,12 +17,18 @@ type Item = {
 };
 type Secret = { name: string; link: string | null };
 type Snapshot = {
+  ready: boolean;
   items: Item[];
   address: string | null;
   secret: Secret | null;
 };
 type Selection = { selected: number; errors: string[] };
-type Invite = { pin: string; link: string; expires_in: number };
+type Invite = {
+  pin: string;
+  link: string;
+  expires_in: number;
+  remaining_ms: number;
+};
 
 function formatSize(bytes: number) {
   const unit = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 1 });
@@ -48,7 +60,6 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [detectingIp, setDetectingIp] = useState(false);
   const [port, setPort] = useState("8787");
   const [invite, setInvite] = useState<Invite>();
-  const [inviteExpired, setInviteExpired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -70,18 +81,28 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
     setSnapshot(current);
     if (!current.address) {
       setInvite(undefined);
-      setInviteExpired(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!invite) return;
-    const timer = window.setTimeout(() => {
-      setInvite(undefined);
-      setInviteExpired(true);
-    }, invite.expires_in * 1000);
-    return () => window.clearTimeout(timer);
-  }, [invite]);
+    if (!address || busy) return;
+    let active = true;
+    let timer = 0;
+    async function readPairing() {
+      try {
+        const current = await invoke<Invite | null>("current_pairing");
+        if (active) setInvite(current ?? undefined);
+      } catch (error) {
+        if (active) setError(errorText(error));
+      }
+      if (active) timer = window.setTimeout(readPairing, 900);
+    }
+    void readPairing();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [address, busy]);
 
   useEffect(() => {
     const update = () => {
@@ -135,6 +156,21 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function startPairing() {
+    if (!address) {
+      const chosenIp =
+        ip.trim() || (await invoke<string | null>("suggest_lan_ip"));
+      if (!chosenIp) {
+        location.hash = "configuracoes";
+        throw "Informe o IPv4 da rede para iniciar o pareamento.";
+      }
+      setIp(chosenIp);
+      await invoke("start_server", { ip: chosenIp, port: Number(port) });
+      await refresh();
+    }
+    setInvite(await invoke<Invite>("pairing_invite"));
   }
 
   function chooseFiles() {
@@ -215,7 +251,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
             </p>
           </div>
           {!settings && (
-            <button className="primary" disabled={busy} onClick={chooseFiles}>
+            <button className="primary" disabled={busy || !snapshot?.ready} onClick={chooseFiles}>
               Adicionar arquivos
             </button>
           )}
@@ -331,7 +367,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       Parar servidor LAN
                     </button>
                   ) : (
-                    <button className="primary" disabled={busy}>
+                    <button className="primary" disabled={busy || !snapshot?.ready}>
                       Iniciar compartilhamento
                     </button>
                   )}
@@ -365,7 +401,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                   {visible.length === 1 ? "arquivo" : "arquivos"}
                 </span>
               </div>
-              {!snapshot && !error ? (
+              {!snapshot?.ready && !error ? (
                 <p className="empty">Carregando biblioteca…</p>
               ) : !visible.length ? (
                 <div className="empty">
@@ -436,15 +472,27 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                   <p className="address">http://{address}</p>
                   <p>
                     Abra este endereço no navegador de um aparelho na mesma rede
-                    e digite o código exibido aqui. Gere um código para cada
-                    aparelho novo.
+                    e toque em Iniciar pareamento.
                   </p>
                   {invite && (
                     <>
-                      <div className="pair-code" role="status">
-                        <span>Código de pareamento</span>
-                        <strong>{invite.pin}</strong>
-                        <span>Uso único · válido por 2 minutos</span>
+                      <div className="pair-code">
+                        <div className="pair-code-value" aria-live="polite">
+                          <span>Código de pareamento</span>
+                          <strong>{invite.pin}</strong>
+                        </div>
+                        <div
+                          className="pair-timer"
+                          key={invite.link}
+                          style={
+                            {
+                              "--pair-progress": `${(360 * invite.remaining_ms) / (invite.expires_in * 1000)}deg`,
+                            } as CSSProperties
+                          }
+                          aria-label="Tempo para renovar o código"
+                        >
+                          <span>{`${Math.floor(Math.ceil(invite.remaining_ms / 1000) / 60)}:${String(Math.ceil(invite.remaining_ms / 1000) % 60).padStart(2, "0")}`}</span>
+                        </div>
                       </div>
                       <details className="pair-alternative">
                         <summary>Usar o link de pareamento</summary>
@@ -470,24 +518,21 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       </details>
                     </>
                   )}
-                  {inviteExpired && (
-                    <p role="status">
-                      O código expirou. Gere outro para parear.
-                    </p>
-                  )}
                   <button
                     className={invite ? "secondary" : "primary"}
                     disabled={busy}
                     onClick={() =>
-                      void run(async () => {
-                        setInvite(await invoke<Invite>("pairing_invite"));
-                        setInviteExpired(false);
-                      })
+                      void run(
+                        invite
+                          ? async () => {
+                              await invoke("close_pairing");
+                              setInvite(undefined);
+                            }
+                          : startPairing,
+                      )
                     }
                   >
-                    {invite || inviteExpired
-                      ? "Gerar novo código"
-                      : "Gerar código"}
+                    {invite ? "Encerrar pareamento" : "Iniciar pareamento"}
                   </button>
                   <button
                     className="text-button"
@@ -496,7 +541,6 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       void run(async () => {
                         await invoke("revoke_devices");
                         setInvite(undefined);
-                        setInviteExpired(false);
                         setMessage("Acessos revogados.");
                       })
                     }
@@ -507,14 +551,15 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               ) : (
                 <>
                   <p>
-                    Inicie o servidor LAN nas configurações para parear
-                    aparelhos.
+                    Conecte o outro aparelho à mesma rede e inicie o pareamento.
                   </p>
-                  {!settings && (
-                    <a className="secondary" href="#configuracoes">
-                      Abrir configurações
-                    </a>
-                  )}
+                  <button
+                    className="primary"
+                    disabled={busy || !snapshot?.ready}
+                    onClick={() => void run(startPairing)}
+                  >
+                    Iniciar pareamento
+                  </button>
                 </>
               )}
             </section>

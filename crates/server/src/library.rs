@@ -1,20 +1,24 @@
 use std::{
+    collections::HashSet,
     error::Error,
     fmt,
     fs::Metadata,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use serde::Serialize;
+use axum::Json;
+use serde::{Deserialize, Serialize};
 use skipsharer_core::{
     ShareStatus,
     paths::{ShareablePath, WindowsFileError},
 };
 use uuid::Uuid;
 
-use crate::secrets::Secrets;
+use crate::{secrets::Secrets, state_file};
 
 const MAX_ITEMS: usize = 5_000;
+const MAX_HISTORY_BYTES: usize = 50 * 1024 * 1024;
 
 /// Metadata available to the desktop and to authorized LAN clients.
 #[derive(Clone, Debug, Serialize)]
@@ -31,6 +35,7 @@ pub struct SharedItem {
     pub thumb: bool,
 }
 
+#[derive(Clone)]
 struct Entry {
     item: SharedItem,
     path: ShareablePath,
@@ -48,10 +53,28 @@ pub struct LocalItem {
     available: bool,
 }
 
-/// The local library, retained across LAN server restarts within the same process.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    version: u32,
+    items: Vec<HistoryItem>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryItem {
+    id: Uuid,
+    path: PathBuf,
+    size: u64,
+    shared: bool,
+}
+
+/// The local library with optional on-disk history.
 #[derive(Clone, Default)]
 pub struct Library {
     entries: Arc<Mutex<Vec<Entry>>>,
+    mutations: Arc<tokio::sync::Mutex<()>>,
+    history: Option<Arc<PathBuf>>,
     pub(crate) secrets: Arc<Secrets>,
 }
 
@@ -66,6 +89,8 @@ pub enum LibraryError {
     SharingConflict,
     /// A secret delivery is still active.
     SecretActive,
+    /// The history could not be loaded or saved.
+    Storage,
     /// The library or its worker is unavailable.
     Unavailable,
 }
@@ -79,6 +104,7 @@ impl fmt::Display for LibraryError {
                 "remova o arquivo do compartilhamento atual antes de mudar para outro modo"
             }
             Self::SecretActive => "conclua ou cancele o envio secreto atual primeiro",
+            Self::Storage => "não foi possível ler ou salvar o histórico da biblioteca",
             Self::Unavailable => "a biblioteca está indisponível",
         })
     }
@@ -87,13 +113,104 @@ impl fmt::Display for LibraryError {
 impl Error for LibraryError {}
 
 impl Library {
+    /// Loads the saved library and checks the availability of its registered files.
+    /// # Errors
+    /// Returns an error if the history and any backup cannot be read.
+    pub fn load(history: PathBuf) -> Result<Self, LibraryError> {
+        let items = match read_history(&history) {
+            Ok(Some(items)) => items,
+            Err(_) => read_history(&history.with_extension("bak"))?.ok_or(LibraryError::Storage)?,
+            Ok(None) => read_history(&history.with_extension("bak"))?.unwrap_or_default(),
+        };
+        let mut keys = HashSet::new();
+        let mut ids = HashSet::new();
+        let entries = items
+            .into_iter()
+            .filter_map(|record| {
+                let path = ShareablePath::restore(record.path.to_str()?).ok()?;
+                let key = path.dedup_key();
+                if ids.contains(&record.id) || !keys.insert(key.clone()) {
+                    return None;
+                }
+                ids.insert(record.id);
+                let live = path.open().ok();
+                let item = shared_item(
+                    record.id,
+                    &path,
+                    live.as_ref()
+                        .map_or(record.size, |(_, metadata)| metadata.len()),
+                );
+                Some(Entry {
+                    item,
+                    path,
+                    key,
+                    status: if live.is_some() {
+                        ShareStatus::Active
+                    } else {
+                        ShareStatus::Missing
+                    },
+                    shared: record.shared,
+                })
+            })
+            .collect();
+        Ok(Self {
+            entries: Arc::new(Mutex::new(entries)),
+            history: Some(Arc::new(history)),
+            ..Self::default()
+        })
+    }
+
     /// Registers a manually selected file. A duplicate keeps its original ID.
     /// # Errors
     /// Returns an error when validation or registration fails.
     pub async fn add_file(&self, input: String) -> Result<SharedItem, LibraryError> {
-        let (path, metadata) = register(input).await?;
+        self.add_files(vec![input])
+            .await
+            .pop()
+            .ok_or(LibraryError::Unavailable)?
+    }
+
+    /// Registers a selection in a single history write and returns each file's result.
+    pub async fn add_files(&self, inputs: Vec<String>) -> Vec<Result<SharedItem, LibraryError>> {
+        let count = inputs.len();
+        let Ok(paths) = tokio::task::spawn_blocking(move || {
+            inputs
+                .into_iter()
+                .map(|path| ShareablePath::register(&path).map_err(LibraryError::File))
+                .collect::<Vec<_>>()
+        })
+        .await
+        else {
+            return vec![Err(LibraryError::Unavailable); count];
+        };
+        let _mutation = self.mutations.lock().await;
+        let Ok(before) = self.entries().map(|entries| entries.clone()) else {
+            return vec![Err(LibraryError::Unavailable); count];
+        };
+        let mut after = before.clone();
+        let mut results: Vec<_> = paths
+            .into_iter()
+            .map(|result| {
+                result.and_then(|(path, metadata)| self.register_item(&mut after, path, &metadata))
+            })
+            .collect();
+        if results.iter().any(Result::is_ok)
+            && let Err(error) = self.commit(&before, after).await
+        {
+            for result in results.iter_mut().filter(|result| result.is_ok()) {
+                *result = Err(error);
+            }
+        }
+        results
+    }
+
+    fn register_item(
+        &self,
+        entries: &mut Vec<Entry>,
+        path: ShareablePath,
+        metadata: &Metadata,
+    ) -> Result<SharedItem, LibraryError> {
         let key = path.dedup_key();
-        let mut entries = self.entries()?;
         if self
             .secrets
             .contains(&key)
@@ -111,13 +228,11 @@ impl Library {
         }
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| LibraryError::Unavailable)?;
-        let item = SharedItem {
-            id: uuid::Builder::from_random_bytes(random).into_uuid(),
-            name: path.display_name().to_owned(),
-            size: metadata.len(),
-            mime: "application/octet-stream",
-            thumb: false,
-        };
+        let item = shared_item(
+            uuid::Builder::from_random_bytes(random).into_uuid(),
+            &path,
+            metadata.len(),
+        );
         if entries.iter().any(|entry| entry.item.id == item.id) {
             return Err(LibraryError::Unavailable);
         }
@@ -137,6 +252,7 @@ impl Library {
     pub async fn create_secret(&self, input: String) -> Result<(), LibraryError> {
         let (path, _) = register(input).await?;
         let key = path.dedup_key();
+        let _mutation = self.mutations.lock().await;
         let entries = self.entries()?;
         if entries.iter().any(|entry| entry.key == key) {
             return Err(LibraryError::SharingConflict);
@@ -151,11 +267,16 @@ impl Library {
     /// Removes an entry and leaves its file on disk.
     /// # Errors
     /// Returns an error if the library is unavailable.
-    pub fn remove(&self, id: Uuid) -> Result<bool, LibraryError> {
-        let mut entries = self.entries()?;
-        let size = entries.len();
-        entries.retain(|entry| entry.item.id != id);
-        Ok(entries.len() != size)
+    pub async fn remove(&self, id: Uuid) -> Result<bool, LibraryError> {
+        let _mutation = self.mutations.lock().await;
+        let before = self.entries()?.clone();
+        let mut after = before.clone();
+        after.retain(|entry| entry.item.id != id);
+        if before.len() == after.len() {
+            return Ok(false);
+        }
+        self.commit(&before, after).await?;
+        Ok(true)
     }
 
     /// Returns active entries in reverse order of registration.
@@ -190,12 +311,17 @@ impl Library {
     /// Pauses or resumes sharing an existing entry without changing its identity.
     /// # Errors
     /// Returns an error if the library is unavailable.
-    pub fn set_shared(&self, id: Uuid, shared: bool) -> Result<bool, LibraryError> {
-        let mut entries = self.entries()?;
-        let Some(entry) = entries.iter_mut().find(|entry| entry.item.id == id) else {
+    pub async fn set_shared(&self, id: Uuid, shared: bool) -> Result<bool, LibraryError> {
+        let _mutation = self.mutations.lock().await;
+        let before = self.entries()?.clone();
+        let mut after = before.clone();
+        let Some(entry) = after.iter_mut().find(|entry| entry.item.id == id) else {
             return Ok(false);
         };
-        entry.shared = shared;
+        if entry.shared != shared {
+            entry.shared = shared;
+            self.commit(&before, after).await?;
+        }
         Ok(true)
     }
 
@@ -234,6 +360,63 @@ impl Library {
 
     fn entries(&self) -> Result<MutexGuard<'_, Vec<Entry>>, LibraryError> {
         self.entries.lock().map_err(|_| LibraryError::Unavailable)
+    }
+
+    async fn commit(&self, before: &[Entry], after: Vec<Entry>) -> Result<(), LibraryError> {
+        if let Some(history) = self.history.clone() {
+            let old = state_file::json_bytes(to_history(before), MAX_HISTORY_BYTES)
+                .await
+                .map_err(|_| LibraryError::Storage)?;
+            let new = state_file::json_bytes(to_history(&after), MAX_HISTORY_BYTES)
+                .await
+                .map_err(|_| LibraryError::Storage)?;
+            if old != new {
+                tokio::task::spawn_blocking(move || {
+                    state_file::replace(&history.with_extension("bak"), &old)?;
+                    state_file::replace(&history, &new)
+                })
+                .await
+                .map_err(|_| LibraryError::Storage)?
+                .map_err(|_| LibraryError::Storage)?;
+            }
+        }
+        *self.entries()? = after;
+        Ok(())
+    }
+}
+
+fn shared_item(id: Uuid, path: &ShareablePath, size: u64) -> SharedItem {
+    SharedItem {
+        id,
+        name: path.display_name().to_owned(),
+        size,
+        mime: "application/octet-stream",
+        thumb: false,
+    }
+}
+
+fn read_history(path: &Path) -> Result<Option<Vec<HistoryItem>>, LibraryError> {
+    let bytes = state_file::read(path, MAX_HISTORY_BYTES).map_err(|_| LibraryError::Storage)?;
+    let Some(bytes) = bytes else { return Ok(None) };
+    let Json(history) = Json::<History>::from_bytes(&bytes).map_err(|_| LibraryError::Storage)?;
+    if history.version != 1 || history.items.len() > MAX_ITEMS {
+        return Err(LibraryError::Storage);
+    }
+    Ok(Some(history.items))
+}
+
+fn to_history(entries: &[Entry]) -> History {
+    History {
+        version: 1,
+        items: entries
+            .iter()
+            .map(|entry| HistoryItem {
+                id: entry.item.id,
+                path: entry.path.stored_path().to_owned(),
+                size: entry.item.size,
+                shared: entry.shared,
+            })
+            .collect(),
     }
 }
 

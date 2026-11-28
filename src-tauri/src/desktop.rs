@@ -1,10 +1,10 @@
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 use serde::Serialize;
-use skipsharer_server::{LanServer, Library, LocalItem, PairingInvite, SecretInvite};
+use skipsharer_server::{Devices, LanServer, Library, LocalItem, PairingInvite, SecretInvite};
 use tauri::{
     AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
@@ -18,15 +18,20 @@ const WINDOW: &str = "main";
 const SERVER_UNAVAILABLE: &str = "O controle de compartilhamento está indisponível.";
 
 struct Desktop {
-    library: Library,
+    data: OnceLock<Result<LocalState, String>>,
     server: Mutex<Option<LanServer>>,
     lifecycle: Semaphore,
+}
+
+struct LocalState {
+    library: Library,
+    devices: Devices,
 }
 
 impl Default for Desktop {
     fn default() -> Self {
         Self {
-            library: Library::default(),
+            data: OnceLock::new(),
             server: Mutex::new(None),
             lifecycle: Semaphore::new(1),
         }
@@ -34,6 +39,14 @@ impl Default for Desktop {
 }
 
 impl Desktop {
+    fn local(&self) -> Result<&LocalState, String> {
+        self.data
+            .get()
+            .ok_or_else(|| "A biblioteca ainda está carregando.".to_owned())?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     fn server(&self) -> Result<MutexGuard<'_, Option<LanServer>>, String> {
         self.server
             .lock()
@@ -56,6 +69,7 @@ impl Desktop {
 
 #[derive(Serialize)]
 struct Snapshot {
+    ready: bool,
     items: Vec<LocalItem>,
     address: Option<String>,
     secret: Option<SecretInvite>,
@@ -69,10 +83,20 @@ struct Selection {
 
 #[tauri::command]
 fn snapshot(desktop: State<'_, Desktop>) -> Result<Snapshot, String> {
+    if desktop.data.get().is_none() {
+        return Ok(Snapshot {
+            ready: false,
+            items: Vec::new(),
+            address: None,
+            secret: None,
+        });
+    }
+    let local = desktop.local()?;
     let server = desktop.server()?;
     let running = server.as_ref().filter(|server| server.is_running());
     Ok(Snapshot {
-        items: desktop
+        ready: true,
+        items: local
             .library
             .list_local()
             .map_err(|error| error.to_string())?,
@@ -97,6 +121,7 @@ async fn suggest_lan_ip() -> Result<Option<String>, String> {
 #[tauri::command]
 async fn choose_files(app: AppHandle) -> Result<Selection, String> {
     let desktop = app.state::<Desktop>();
+    let library = &desktop.local()?.library;
     let (send, receive) = oneshot::channel();
     app.dialog().file().pick_files(move |files| {
         drop(send.send(files));
@@ -109,15 +134,18 @@ async fn choose_files(app: AppHandle) -> Result<Selection, String> {
         selected: files.len(),
         errors: Vec::new(),
     };
-    for file in files {
-        let path = match selected_path(file) {
-            Ok(path) => path,
+    let paths = files
+        .into_iter()
+        .filter_map(|file| match selected_path(file) {
+            Ok(path) => Some(path),
             Err(error) => {
                 result.errors.push(error.to_owned());
-                continue;
+                None
             }
-        };
-        if let Err(error) = desktop.library.add_file(path).await {
+        })
+        .collect();
+    for added in library.add_files(paths).await {
+        if let Err(error) = added {
             result.errors.push(error.to_string());
         }
     }
@@ -157,6 +185,7 @@ async fn choose_secret(app: AppHandle) -> Result<(), String> {
         return Err("Inicie o servidor LAN primeiro.".to_owned());
     }
     desktop
+        .local()?
         .library
         .create_secret(selected_path(file)?)
         .await
@@ -174,21 +203,25 @@ fn cancel_secret(desktop: State<'_, Desktop>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn remove_file(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
+async fn remove_file(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
     let id = Uuid::parse_str(&id).map_err(|_| "Identificador de arquivo inválido.")?;
     desktop
+        .local()?
         .library
         .remove(id)
+        .await
         .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
-fn set_shared(desktop: State<'_, Desktop>, id: String, shared: bool) -> Result<(), String> {
+async fn set_shared(desktop: State<'_, Desktop>, id: String, shared: bool) -> Result<(), String> {
     let id = Uuid::parse_str(&id).map_err(|_| "Identificador de arquivo inválido.")?;
     if !desktop
+        .local()?
         .library
         .set_shared(id, shared)
+        .await
         .map_err(|error| error.to_string())?
     {
         return Err("Arquivo indisponível na biblioteca.".to_owned());
@@ -218,9 +251,14 @@ async fn start_server(app: AppHandle, ip: String, port: u16) -> Result<(), Strin
     {
         return Err("Pare o servidor LAN antes de trocar o endereço.".to_owned());
     }
-    let server = LanServer::start(desktop.library.clone(), SocketAddr::new(ip, port))
-        .await
-        .map_err(|error| error.to_string())?;
+    let local = desktop.local()?;
+    let server = LanServer::start_with_devices(
+        local.library.clone(),
+        local.devices.clone(),
+        SocketAddr::new(ip, port),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     *desktop.server()? = Some(server);
     Ok(())
 }
@@ -241,13 +279,58 @@ fn pairing_invite(desktop: State<'_, Desktop>) -> Result<PairingInvite, String> 
 }
 
 #[tauri::command]
-fn revoke_devices(desktop: State<'_, Desktop>) -> Result<(), String> {
+fn current_pairing(desktop: State<'_, Desktop>) -> Result<Option<PairingInvite>, String> {
     desktop
         .server()?
         .as_ref()
-        .ok_or("O compartilhamento está pausado.")?
-        .revoke_devices()
+        .filter(|server| server.is_running())
+        .map(LanServer::current_pairing)
+        .transpose()
+        .map(Option::flatten)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn close_pairing(desktop: State<'_, Desktop>) -> Result<(), String> {
+    if let Some(server) = desktop.server()?.as_ref() {
+        server.close_pairing().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn revoke_devices(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Desktop>()
+            .server()?
+            .as_ref()
+            .ok_or("O compartilhamento está pausado.")?
+            .revoke_devices()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| SERVER_UNAVAILABLE.to_owned())?
+}
+
+fn load_local_state(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let loaded = (|| {
+            let directory = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|_| "Não foi possível localizar os dados do SkipSharer.".to_owned())?;
+            let library =
+                Library::load(directory.join("history.json")).map_err(|error| error.to_string())?;
+            let devices = Devices::load(directory.join("devices.dat")).map_err(|_| {
+                "Não foi possível ler os pareamentos salvos neste perfil do Windows.".to_owned()
+            })?;
+            Ok(LocalState { library, devices })
+        })();
+        let _ = app.state::<Desktop>().data.set(loaded);
+        if let Some(window) = app.get_webview_window(WINDOW) {
+            report(window.eval("window.dispatchEvent(new Event('skipsharer-refresh'))"));
+        }
+    });
 }
 
 fn show_window(app: &AppHandle, settings: bool) -> tauri::Result<()> {
@@ -311,6 +394,8 @@ pub(crate) fn run() -> tauri::Result<()> {
             start_server,
             stop_server,
             pairing_invite,
+            current_pairing,
+            close_pairing,
             revoke_devices
         ])
         .setup(|app| {
@@ -361,6 +446,7 @@ pub(crate) fn run() -> tauri::Result<()> {
                 })
                 .build(app)?;
             show_window(app.handle(), false)?;
+            load_local_state(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

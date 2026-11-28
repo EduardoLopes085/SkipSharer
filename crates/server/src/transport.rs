@@ -27,11 +27,12 @@ use tokio::{
 };
 
 use crate::{
+    devices::Devices,
     lan::{can_bind, private_peer},
     library::Library,
     routes::{self, HttpState, Peer, TransferMonitor},
     secrets::{SecretInvite, Secrets, Transfer},
-    sessions::{Access, INVITE_TTL},
+    sessions::{Access, INVITE_TTL, IssuedInvite},
 };
 
 const GLOBAL_CONNECTIONS: usize = 32;
@@ -59,6 +60,8 @@ pub struct PairingInvite {
     pub link: String,
     /// Lifetime of the invitation, in seconds.
     pub expires_in: u64,
+    /// Time left in this invitation's current lifetime.
+    pub remaining_ms: u64,
 }
 
 /// A server lifecycle operation failed.
@@ -90,24 +93,36 @@ impl LanServer {
     /// # Errors
     /// Returns an error if the IP is outside the LAN policy or the listener fails.
     pub async fn start(library: Library, address: SocketAddr) -> Result<Self, ServerError> {
+        Self::start_with_devices(library, Devices::default(), address).await
+    }
+
+    /// Starts the LAN server with the provided device authorizations.
+    /// # Errors
+    /// Returns an error if the address cannot be used or the server fails to start.
+    pub async fn start_with_devices(
+        library: Library,
+        devices: Devices,
+        address: SocketAddr,
+    ) -> Result<Self, ServerError> {
         if !can_bind(address) {
             return Err(ServerError::InvalidBindAddress);
         }
         let listener = bind_listener(address)
             .await
             .map_err(|error| ServerError::Bind(error.kind()))?;
-        Self::spawn(library, listener, private_peer)
+        Self::spawn(library, devices, listener, private_peer)
     }
 
     fn spawn(
         library: Library,
+        devices: Devices,
         listener: TcpListener,
         peer_policy: fn(IpAddr) -> Option<IpAddr>,
     ) -> Result<Self, ServerError> {
         let address = listener
             .local_addr()
             .map_err(|error| ServerError::Bind(error.kind()))?;
-        let access = Arc::new(Access::default());
+        let access = Arc::new(Access::new(devices));
         let secrets = Arc::clone(&library.secrets);
         secrets.cancel().ok_or(ServerError::Unavailable)?;
         let router = routes::router(HttpState {
@@ -152,11 +167,36 @@ impl LanServer {
             return Err(ServerError::Unavailable);
         }
         let invite = self.access.invite().ok_or(ServerError::Unavailable)?;
-        Ok(PairingInvite {
+        Ok(self.pairing_details(invite))
+    }
+
+    /// Returns the current invitation, rotating an expired or redeemed code when enabled.
+    /// # Errors
+    /// Returns an error when credentials cannot be read or regenerated.
+    pub fn current_pairing(&self) -> Result<Option<PairingInvite>, ServerError> {
+        self.access
+            .current_invite()
+            .map(|invite| invite.map(|invite| self.pairing_details(invite)))
+            .ok_or(ServerError::Unavailable)
+    }
+
+    /// Closes pairing and invalidates the current invitation.
+    /// # Errors
+    /// Returns an error when credentials cannot be updated.
+    pub fn close_pairing(&self) -> Result<(), ServerError> {
+        self.access
+            .close_pairing()
+            .then_some(())
+            .ok_or(ServerError::Unavailable)
+    }
+
+    fn pairing_details(&self, invite: IssuedInvite) -> PairingInvite {
+        PairingInvite {
             pin: invite.pin,
             link: format!("http://{}/pair/{}", self.address, invite.token),
             expires_in: INVITE_TTL.as_secs(),
-        })
+            remaining_ms: invite.remaining_ms,
+        }
     }
 
     /// Revokes existing device sessions and unused pairing links.
@@ -418,7 +458,7 @@ mod tests {
         assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let server = LanServer::spawn(library.clone(), listener, Some)?;
+        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
         let page = request(address, "GET", "/", &host).await?;
@@ -609,10 +649,10 @@ mod tests {
         assert!(two.ends_with("\r\n\r\narquivo de teste"));
         assert!(three.ends_with("\r\n\r\nsegundo arquivo"));
         drop(slow_socket);
-        assert!(library.remove(slow.id)?);
+        assert!(library.remove(slow.id).await?);
         fs::remove_file(slow_file)?;
 
-        assert!(library.set_shared(item.id, false)?);
+        assert!(library.set_shared(item.id, false).await?);
         assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
         for device in [&headers, &other] {
             let list = request(address, "GET", "/api/files", device).await?;
@@ -629,9 +669,9 @@ mod tests {
                     .ends_with("\r\n\r\nsegundo arquivo")
             );
         }
-        assert!(library.remove(added_item.id)?);
+        assert!(library.remove(added_item.id).await?);
         fs::remove_file(added)?;
-        assert!(library.set_shared(item.id, true)?);
+        assert!(library.set_shared(item.id, true).await?);
 
         fs::remove_file(&file)?;
         assert!(
@@ -646,7 +686,7 @@ mod tests {
                 .await?
                 .ends_with("\r\n\r\nrestaurado")
         );
-        assert!(library.remove(item.id)?);
+        assert!(library.remove(item.id).await?);
         assert!(file.exists());
         assert!(
             request(address, "GET", &target, &headers)
@@ -677,7 +717,7 @@ mod tests {
         fs::File::create(&file)?.set_len(total)?;
         let library = Library::default();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let server = LanServer::spawn(library.clone(), listener, Some)?;
+        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
         library

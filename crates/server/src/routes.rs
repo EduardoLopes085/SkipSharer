@@ -29,10 +29,7 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::{
-    lan::host_matches,
-    library::Library,
-    secrets::Transfer,
-    sessions::{Access, SESSION_TTL},
+    devices::SESSION_TTL, lan::host_matches, library::Library, secrets::Transfer, sessions::Access,
 };
 
 const SESSION_COOKIE: &str = "skipsharer_session";
@@ -145,7 +142,9 @@ async fn pair(
     Extension(peer): Extension<Peer>,
     Path(token): Path<String>,
 ) -> Response {
-    let Some(session) = state.access.pair(peer.0, &token) else {
+    let Ok(Some(session)) =
+        tokio::task::spawn_blocking(move || state.access.pair(peer.0, &token)).await
+    else {
         return unauthorized();
     };
     (
@@ -165,13 +164,19 @@ async fn pair_pin(
 ) -> Response {
     // A cross-origin browser request cannot set this header without CORS.
     let mut pins = headers.get_all("x-skipsharer-pin").iter();
-    let Some(pin) = pins.next().and_then(|value| value.to_str().ok()) else {
+    let Some(pin) = pins
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+    else {
         return unauthorized();
     };
     if pins.next().is_some() {
         return unauthorized();
     }
-    let Some(session) = state.access.pair_pin(peer.0, pin) else {
+    let Ok(Some(session)) =
+        tokio::task::spawn_blocking(move || state.access.pair_pin(peer.0, &pin)).await
+    else {
         return unauthorized();
     };
     (

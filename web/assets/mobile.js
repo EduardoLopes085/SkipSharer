@@ -5,6 +5,8 @@ const status = document.getElementById("status");
 const files = document.getElementById("files");
 const count = document.getElementById("count");
 const title = document.getElementById("title");
+const pairStart = document.getElementById("pair-start");
+const startPairing = document.getElementById("start-pairing");
 const pairForm = document.getElementById("pair-form");
 const pin = document.getElementById("pin");
 const pairButton = pairForm.querySelector("button");
@@ -13,6 +15,19 @@ const units = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 1 });
 let items = [];
 let paired = false;
 let loading = false;
+let pairingStarted = false;
+
+const fileTypes = [
+  [
+    "Imagem",
+    new Set(["jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "svg"]),
+  ],
+  ["Vídeo", new Set(["mp4", "mov", "mkv", "webm", "avi"])],
+  ["Áudio", new Set(["mp3", "m4a", "flac", "wav", "ogg"])],
+  ["Documento", new Set(["txt", "pdf", "doc", "docx", "odt"])],
+  ["Planilha", new Set(["csv", "xls", "xlsx", "ods"])],
+  ["Compactado", new Set(["zip", "rar", "7z", "gz", "tar"])],
+];
 
 function size(bytes) {
   if (bytes < 1000) return `${bytes} B`;
@@ -37,25 +52,46 @@ function render() {
     const link = document.createElement("a");
     link.className = "file";
     link.href = `/download/${encodeURIComponent(item.id)}`;
+    const extension = item.name
+      .match(/\.([a-z0-9]{1,7})$/i)?.[1]
+      ?.toLowerCase();
+    const type =
+      fileTypes.find(([, formats]) => formats.has(extension))?.[0] ?? "Arquivo";
+    const preview = document.createElement("span");
+    preview.className = "preview";
+    preview.setAttribute("aria-hidden", "true");
+    preview.textContent = extension?.toUpperCase() ?? "ARQ";
+    if (item.thumb) {
+      const image = document.createElement("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.decoding = "async";
+      image.addEventListener("load", () => (image.dataset.ready = ""), {
+        once: true,
+      });
+      image.addEventListener("error", () => image.remove(), { once: true });
+      image.src = `/thumb/${encodeURIComponent(item.id)}`;
+      preview.append(image);
+    }
     const details = document.createElement("span");
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = item.name;
     const length = document.createElement("span");
     length.className = "size";
-    length.textContent = size(item.size);
+    length.textContent = `${type} · ${size(item.size)}`;
     const action = document.createElement("span");
     action.className = "action";
     action.textContent = "Baixar";
     details.append(name, length);
-    link.append(details, action);
+    link.append(preview, details, action);
     row.append(link);
     rows.append(row);
   }
   files.replaceChildren(rows);
   files.hidden = matches.length === 0;
   searchRow.hidden = items.length === 0;
-  count.textContent = `${matches.length} ${matches.length === 1 ? "arquivo" : "arquivos"}`;
+  count.textContent = `${matches.length} ${matches.length === 1 ? "arquivo" : "arquivos"} · ${size(matches.reduce((total, item) => total + item.size, 0))}`;
   message(
     items.length === 0
       ? "Nenhum arquivo está compartilhado."
@@ -81,7 +117,8 @@ async function load() {
       render();
       title.textContent = "Parear este aparelho";
       refresh.hidden = true;
-      pairForm.hidden = false;
+      pairStart.hidden = pairingStarted;
+      pairForm.hidden = !pairingStarted;
       message("");
     } else if (response.ok) {
       const next = await response.json();
@@ -91,9 +128,12 @@ async function load() {
           (item, index) =>
             item.id !== items[index].id ||
             item.name !== items[index].name ||
-            item.size !== items[index].size,
+            item.size !== items[index].size ||
+            item.thumb !== items[index].thumb,
         );
       pairForm.hidden = true;
+      pairStart.hidden = true;
+      pairingStarted = false;
       pin.value = "";
       title.textContent = "Arquivos compartilhados";
       refresh.hidden = false;
@@ -113,6 +153,13 @@ async function load() {
   }
 }
 
+startPairing.addEventListener("click", () => {
+  pairingStarted = true;
+  pairStart.hidden = true;
+  pairForm.hidden = false;
+  pin.focus();
+});
+
 pairForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   pairButton.disabled = true;
@@ -129,7 +176,7 @@ pairForm.addEventListener("submit", async (event) => {
       if (paired) title.focus();
     } else if (response.status === 401) {
       pairStatus.textContent =
-        "Código inválido ou indisponível. Confira os dígitos ou gere um novo no PC.";
+        "Código inválido ou vencido. Confira o código atual no PC.";
       pin.select();
     } else {
       pairStatus.textContent = "Não foi possível parear. Tente em instantes.";
