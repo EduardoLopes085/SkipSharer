@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 mod https;
 mod network;
+mod pairing_qr;
 use https::{HttpsProfile, HttpsStatus};
 use network::NetworkState;
 
@@ -516,6 +517,8 @@ pub(crate) fn run() -> tauri::Result<()> {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             suggest_lan_ip,
+            network::diagnose_connection,
+            pairing_qr::library_qr,
             choose_files,
             choose_secret,
             cancel_secret,

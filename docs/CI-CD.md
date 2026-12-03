@@ -1,6 +1,8 @@
 # Integração e entrega contínuas
 
-**CI** roda quando um PR é aberto ou atualizado para `main` ou `develop` e quando há um push nessas branches. Uma execução semanal também consulta avisos de segurança publicados desde a última mudança. **Entrega** compila o instalador a partir de uma versão marcada e o coloca em um rascunho para revisão.
+**CI** roda após um push em qualquer branch, quando um PR é aberto, reaberto, recebe novos commits ou é marcado como pronto para revisão. Também atende à fila de merge, quando configurada, e consulta avisos de segurança semanalmente. **Entrega** compila o instalador quando uma tag de versão é enviada e o coloca em um rascunho para revisão.
+
+Um commit local entra na CI depois do push. Para bloquear merges até os testes passarem, torne os checks obrigatórios no ruleset da branch **depois de confirmar uma execução bem-sucedida**.
 
 ## Como a CI entra em funcionamento
 

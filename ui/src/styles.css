@@ -182,6 +182,21 @@ p {
   color: var(--link);
   overflow-wrap: anywhere;
 }
+.library-qr {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin: 0;
+}
+.library-qr canvas {
+  display: block;
+  width: 144px;
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  background: #fff;
+  image-rendering: pixelated;
+}
 .https-actions {
   display: flex;
   flex-wrap: wrap;
@@ -452,6 +467,19 @@ input::placeholder {
 }
 .paired-empty {
   margin-top: 8px;
+}
+.connection-diagnostic,
+.diagnostic-result {
+  display: grid;
+  gap: 8px;
+}
+.connection-diagnostic {
+  margin-top: 10px;
+}
+.diagnostic-result {
+  padding: 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 7px;
 }
 .secret-name {
   overflow-wrap: anywhere;

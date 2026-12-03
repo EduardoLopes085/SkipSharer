@@ -7,6 +7,8 @@ import {
   useState,
 } from "react";
 import { rememberTheme, themes, type Theme } from "./appearance";
+import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
+import { LibraryQr } from "./LibraryQr";
 
 type Item = {
   id: string;
@@ -72,6 +74,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const linkField = useRef<HTMLInputElement>(null);
+  const addressField = useRef<HTMLInputElement>(null);
   const secretField = useRef<HTMLInputElement>(null);
   const address = snapshot?.address ?? null;
   const origin = snapshot?.origin ?? null;
@@ -218,11 +221,15 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
     });
   }
 
-  async function copyLink(link: string, field: HTMLInputElement | null) {
+  async function copyLink(
+    link: string,
+    field: HTMLInputElement | null,
+    confirmation = "Link copiado.",
+  ) {
     try {
       if (navigator.clipboard) {
         await navigator.clipboard.writeText(link);
-        setMessage("Link copiado.");
+        setMessage(confirmation);
         return;
       }
     } catch {
@@ -601,12 +608,36 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
           <div className="settings-stack">
             <section className="connection" aria-labelledby="connection-title">
               <h2 id="connection-title">Parear aparelho</h2>
-              {address ? (
+              {origin ? (
                 <>
-                  <p className="address">{origin}</p>
+                  <div className="copy-link">
+                    <label>
+                      Endereço da biblioteca
+                      <input
+                        ref={addressField}
+                        value={origin}
+                        readOnly
+                        onFocus={(event) => event.target.select()}
+                      />
+                    </label>
+                    <button
+                      className="secondary"
+                      type="button"
+                      onClick={() =>
+                        void copyLink(
+                          origin,
+                          addressField.current,
+                          "Endereço copiado.",
+                        )
+                      }
+                    >
+                      Copiar endereço
+                    </button>
+                  </div>
+                  <LibraryQr key={origin} origin={origin} />
                   <p>
-                    Abra este endereço no navegador de um aparelho na mesma rede
-                    e toque em Iniciar pareamento.
+                    No navegador, toque em <strong>Iniciar pareamento</strong> e
+                    digite o PIN do PC.
                   </p>
                   {invite && (
                     <>
@@ -744,14 +775,10 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                   )}
                 </details>
               )}
-              <details className="pair-alternative">
-                <summary>Problemas para conectar?</summary>
-                <p className="paired-empty">
-                  Confira se os aparelhos estão na mesma rede e abra o endereço
-                  exibido no PC. No Firewall do Windows, permita o SkipSharer
-                  nas redes privadas.
-                </p>
-              </details>
+              <ConnectionDiagnostics
+                key={`${origin ?? ""}|${reconnecting}|${snapshot?.https ?? ""}`}
+                ready={snapshot?.ready ?? false}
+              />
             </section>
             {!settings && address && (
               <section className="connection" aria-labelledby="secret-title">

@@ -53,7 +53,7 @@ O primeiro comando instala as dependências da interface a partir do lockfile. O
 
 1. **Escolha os arquivos.** Na **Biblioteca**, clique em **Adicionar arquivos**. Você pode selecionar vários de uma vez ou acrescentar mais depois. A lista e o estado de publicação são salvos a cada alteração. Use **Verificar arquivos** após mover ou restaurar arquivos no disco. **Remover** tira o item da biblioteca e preserva o arquivo no disco.
 2. **Ative a rede local.** Conecte o PC e o outro aparelho à mesma rede. **Iniciar pareamento**, na Biblioteca, usa a seleção automática de rede e a porta padrão `8787` na primeira abertura. Em **Configurações → Rede local**, você pode fixar o endereço ou alterar a porta. As preferências são salvas ao iniciar. No modo automático, o servidor acompanha a mudança de IP. Abra o novo endereço no navegador e pareie nele se necessário.
-3. **Pareie cada navegador no primeiro acesso.** Abra o endereço do PC e clique em **Iniciar pareamento** no navegador. Digite o PIN exibido no PC. O indicador circular mostra a troca automática a cada dois minutos, e um PIN usado é substituído. O navegador continua pareado após reiniciar o app se usar o mesmo endereço e conservar o cookie. O pareamento pode ser revogado e expira em até um ano.
+3. **Pareie cada navegador no primeiro acesso.** Escaneie o QR Code da Biblioteca ou use **Copiar endereço**. O QR abre o endereço ativo do servidor. No navegador do outro aparelho, clique em **Iniciar pareamento** e digite o PIN exibido no PC. O indicador circular mostra a troca a cada dois minutos, e um PIN usado é substituído. O navegador continua pareado após reiniciar o app se usar o mesmo endereço e conservar o cookie. O pareamento pode ser revogado e expira em até um ano.
 4. **Baixe ou pause arquivos.** A biblioteca no navegador mostra tipo, tamanho e miniaturas de imagens JPEG, PNG e WebP elegíveis. Navegadores que solicitam a retomada HTTP podem continuar downloads interrompidos. Clique em **Pausar** na linha de um arquivo para ocultá-lo e bloquear novos downloads dele. **Retomar** publica o item de novo.
 
 Para enviar um arquivo a um único destinatário, escolha **Envio secreto** na Biblioteca e envie o **Link exclusivo**. O primeiro navegador a abrir o link ganha acesso ao download. O arquivo fica fora da biblioteca. Você pode cancelar o envio no PC. O convite expira em até dez minutos.
@@ -76,7 +76,7 @@ Se o IP mudar, o servidor HTTPS só inicia se o endereço estiver coberto pelo c
 | `cargo` ou `npm.cmd` não é reconhecido | Abra um novo PowerShell depois da instalação. Volte aos comandos de verificação dos pré-requisitos. |
 | A compilação menciona `link.exe` ou MSVC | Confira se o componente **Desenvolvimento para desktop com C++** foi instalado e se o Rust está usando a toolchain MSVC. |
 | O Tauri não encontra `ui/dist/` | Rode `npm.cmd --prefix ui run build` na raiz antes do `cargo run`. |
-| O celular não consegue abrir a página | Confira **LAN ativa**, o IPv4 e a porta mostrados no desktop e se ambos os aparelhos estão na mesma rede. O endereço precisa apontar para o PC. No celular, `localhost` aponta para o próprio aparelho. |
+| O celular não consegue abrir a página | Abra **Problemas para conectar? → Testar conexão no PC**. O teste identifica o endereço ativo, uma porta alternativa e a correspondência do IP com o certificado HTTPS. Depois abra o endereço no celular para conferir a rede, o firewall e a confiança no certificado. |
 | O firewall do Windows solicitou acesso | Quando a rede for confiável, permita o SkipSharer somente no perfil **Privado**, mantendo o firewall ativo. |
 | O navegador pede um link novo | Gere outro link no PC se o anterior expirou, já foi usado ou o servidor foi reiniciado. |
 | A página abre, mas o arquivo não aparece | Confirme que o item está como **Compartilhando** no PC, ainda existe no disco e depois toque em **Atualizar**. |
@@ -105,6 +105,16 @@ Para testar somente a abertura de um arquivo no Windows, use o utilitário de in
 ```powershell
 cargo run --locked -p skipsharer-core --bin skipsharer-inspect -- (Resolve-Path .\README.md).Path
 ```
+
+### Medição inicial no Windows
+
+Com o app encerrado, rode a medição de abertura e ociosidade. Use um perfil de teste para comparar builds com o mesmo histórico e sem downloads ativos.
+
+```powershell
+.\scripts\measure-desktop.ps1 -Executable .\target\debug\skipsharer.exe
+```
+
+O JSON mostra o tempo até a janela ser detectada, CPU normalizada pelos processadores lógicos e memória do processo e dos filhos com a janela aberta e na bandeja. O tempo de detecção da janela é uma aproximação de abertura. O total de memória residente pode contar páginas compartilhadas mais de uma vez. Compare builds equivalentes no mesmo computador e repita a amostragem. [Medição do working set](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.workingset64)
 
 ## Segurança e contribuição
 
