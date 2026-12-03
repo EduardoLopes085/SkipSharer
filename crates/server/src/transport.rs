@@ -25,6 +25,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::{self, Sleep},
 };
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     devices::Devices,
@@ -33,6 +34,7 @@ use crate::{
     routes::{self, HttpState, Peer, TransferMonitor},
     secrets::{SecretInvite, Secrets, Transfer},
     sessions::{Access, INVITE_TTL, IssuedInvite},
+    tls::TlsIdentity,
 };
 
 const GLOBAL_CONNECTIONS: usize = 32;
@@ -45,6 +47,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// A running read-only HTTP server owned by the desktop process.
 pub struct LanServer {
     address: SocketAddr,
+    secure: bool,
     access: Arc<Access>,
     secrets: Arc<Secrets>,
     stop: oneshot::Sender<()>,
@@ -69,6 +72,8 @@ pub struct PairingInvite {
 pub enum ServerError {
     /// The requested IP is outside the supported private address ranges.
     InvalidBindAddress,
+    /// The configured certificate does not cover the listening address.
+    CertificateAddressMismatch,
     /// The operating system could not bind the listener.
     Bind(io::ErrorKind),
     /// The server task or its state is unavailable.
@@ -79,6 +84,7 @@ impl fmt::Display for ServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidBindAddress => "escolha um endereço privado da rede local",
+            Self::CertificateAddressMismatch => "o certificado HTTPS não cobre o IP da rede local",
             Self::Bind(io::ErrorKind::AddrInUse) => "a porta do servidor já está em uso",
             Self::Bind(_) => "não foi possível iniciar o servidor nesse endereço",
             Self::Unavailable => "o servidor está indisponível",
@@ -104,13 +110,37 @@ impl LanServer {
         devices: Devices,
         address: SocketAddr,
     ) -> Result<Self, ServerError> {
+        Self::start_with_transport(library, devices, address, None).await
+    }
+
+    /// Starts the LAN server with optional HTTPS and transport-scoped authorizations.
+    /// # Errors
+    /// Returns an error if the address, TLS identity, listener or device registry is invalid.
+    pub async fn start_with_transport(
+        library: Library,
+        devices: Devices,
+        address: SocketAddr,
+        tls: Option<TlsIdentity>,
+    ) -> Result<Self, ServerError> {
         if !can_bind(address) {
             return Err(ServerError::InvalidBindAddress);
+        }
+        if tls
+            .as_ref()
+            .is_some_and(|tls| !tls.accepts_ip(address.ip()))
+        {
+            return Err(ServerError::CertificateAddressMismatch);
         }
         let listener = bind_listener(address)
             .await
             .map_err(|error| ServerError::Bind(error.kind()))?;
-        Self::spawn(library, devices, listener, private_peer)
+        let registry = devices.clone();
+        let secure = tls.is_some();
+        tokio::task::spawn_blocking(move || registry.activate_transport(secure))
+            .await
+            .map_err(|_| ServerError::Unavailable)?
+            .map_err(|_| ServerError::Unavailable)?;
+        Self::spawn(library, devices, listener, private_peer, tls)
     }
 
     fn spawn(
@@ -118,24 +148,34 @@ impl LanServer {
         devices: Devices,
         listener: TcpListener,
         peer_policy: fn(IpAddr) -> Option<IpAddr>,
+        tls: Option<TlsIdentity>,
     ) -> Result<Self, ServerError> {
         let address = listener
             .local_addr()
             .map_err(|error| ServerError::Bind(error.kind()))?;
-        let access = Arc::new(Access::new(devices));
+        let secure = tls.is_some();
+        let access = Arc::new(Access::new(devices, secure));
         let secrets = Arc::clone(&library.secrets);
         secrets.cancel().ok_or(ServerError::Unavailable)?;
         let router = routes::router(HttpState {
             bind: address,
+            secure,
             library,
             access: Arc::clone(&access),
             downloads: Arc::new(Semaphore::new(DOWNLOADS)),
             thumbnails: Arc::default(),
         });
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(run_listener(listener, router, stopped, peer_policy));
+        let task = tokio::spawn(run_listener(
+            listener,
+            router,
+            stopped,
+            peer_policy,
+            tls.map(|tls| tls.acceptor()),
+        ));
         Ok(Self {
             address,
+            secure,
             access,
             secrets,
             stop,
@@ -146,6 +186,12 @@ impl LanServer {
     /// Returns the actual listening address.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Returns the browser origin for the selected transport.
+    pub fn origin(&self) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
+        format!("{scheme}://{}", self.address)
     }
 
     /// Reports whether the listener task is still running.
@@ -194,7 +240,7 @@ impl LanServer {
     fn pairing_details(&self, invite: IssuedInvite) -> PairingInvite {
         PairingInvite {
             pin: invite.pin,
-            link: format!("http://{}/pair/{}", self.address, invite.token),
+            link: format!("{}/pair/{}", self.origin(), invite.token),
             expires_in: INVITE_TTL.as_secs(),
             remaining_ms: invite.remaining_ms,
         }
@@ -215,7 +261,7 @@ impl LanServer {
     /// Returns an error if the secret store is unavailable.
     pub fn secret_invite(&self) -> Result<Option<SecretInvite>, ServerError> {
         self.secrets
-            .invite(&format!("http://{}", self.address))
+            .invite(&self.origin())
             .ok_or(ServerError::Unavailable)
     }
 
@@ -258,6 +304,7 @@ async fn run_listener(
     router: Router,
     mut stop: oneshot::Receiver<()>,
     peer_policy: fn(IpAddr) -> Option<IpAddr>,
+    tls: Option<TlsAcceptor>,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let mut peers: HashMap<IpAddr, Weak<Semaphore>> = HashMap::new();
@@ -283,9 +330,17 @@ async fn run_listener(
                 });
                 let Ok(permit) = permits.try_acquire_owned() else { continue };
                 let router = router.clone().layer(Extension(Peer(peer)));
+                let tls = tls.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    serve(socket, router).await;
+                    let socket = WriteTimeout { socket, waiting: None };
+                    if let Some(tls) = tls {
+                        if let Ok(Ok(socket)) = time::timeout(HEADER_TIMEOUT, tls.accept(socket)).await {
+                            serve(socket, router).await;
+                        }
+                    } else {
+                        serve(socket, router).await;
+                    }
                 });
             }
         }
@@ -303,7 +358,7 @@ async fn run_listener(
     Ok(())
 }
 
-async fn serve(socket: TcpStream, router: Router) {
+async fn serve(socket: impl AsyncRead + AsyncWrite + Unpin, router: Router) {
     let (send, mut receive) = oneshot::channel::<Transfer>();
     let router = router.layer(Extension(Arc::new(TransferMonitor(Mutex::new(Some(send))))));
     let connection = http1::Builder::new()
@@ -312,13 +367,7 @@ async fn serve(socket: TcpStream, router: Router) {
         .max_buf_size(16 * 1024)
         .header_read_timeout(HEADER_TIMEOUT)
         .timer(TokioTimer::new())
-        .serve_connection(
-            TokioIo::new(WriteTimeout {
-                socket,
-                waiting: None,
-            }),
-            TowerToHyperService::new(router),
-        );
+        .serve_connection(TokioIo::new(socket), TowerToHyperService::new(router));
     tokio::pin!(connection);
     tokio::select! {
         transfer = &mut receive => {
@@ -469,7 +518,7 @@ mod tests {
         assert_eq!(library.add_file(path.to_owned()).await?.id, item.id);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some)?;
+        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some, None)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
         let page = request(address, "GET", "/", &host).await?;
@@ -626,6 +675,44 @@ mod tests {
                 .is_some_and(|header| header.starts_with("attachment;"))
         );
         assert!(download.ends_with("\r\n\r\narquivo de teste"));
+        let tag = header(&download, "etag").ok_or("missing validator")?;
+        assert_eq!(header(&download, "accept-ranges"), Some("bytes"));
+        for (range, expected) in [("0-6", "arquivo"), ("11-", "teste"), ("-5", "teste")] {
+            let part = request(
+                address,
+                "GET",
+                &target,
+                &format!("{headers}Range: bytes={range}\r\nIf-Range: {tag}\r\n"),
+            )
+            .await?;
+            assert!(part.starts_with("HTTP/1.1 206"));
+            assert_eq!(
+                header(&part, "content-length"),
+                Some(if range == "0-6" { "7" } else { "5" })
+            );
+            assert_eq!(
+                part.split_once("\r\n\r\n").map(|(_, body)| body),
+                Some(expected)
+            );
+        }
+        let invalid = request(
+            address,
+            "GET",
+            &target,
+            &format!("{headers}Range: bytes=0-1,3-7\r\n"),
+        )
+        .await?;
+        assert!(invalid.starts_with("HTTP/1.1 416"));
+        assert_eq!(header(&invalid, "content-range"), Some("bytes */16"));
+        let stale = request(
+            address,
+            "GET",
+            &target,
+            &format!("{headers}Range: bytes=11-\r\nIf-Range: \"old\"\r\n"),
+        )
+        .await?;
+        assert!(stale.starts_with("HTTP/1.1 200"));
+        assert!(stale.ends_with("\r\n\r\narquivo de teste"));
 
         // Publish another file while both browsers are already paired.
         let added = directory.join("segundo.txt");
@@ -748,6 +835,7 @@ mod tests {
             Devices::load(devices_path.clone())?,
             listener,
             Some,
+            None,
         )?;
         let inputs = [picture, paused, missing.clone(), invalid]
             .into_iter()
@@ -790,6 +878,7 @@ mod tests {
             Devices::load(devices_path.clone())?,
             listener,
             Some,
+            None,
         )?;
         assert!(server.secret_invite()?.is_none());
         let paired = format!("{host}Cookie: {cookie}\r\n");
@@ -845,7 +934,7 @@ mod tests {
         fs::File::create(&file)?.set_len(total)?;
         let library = Library::default();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some)?;
+        let server = LanServer::spawn(library.clone(), Devices::default(), listener, Some, None)?;
         let address = server.address();
         let host = format!("Host: {address}\r\n");
         library

@@ -53,12 +53,14 @@ pub(crate) struct Access {
     credentials: Mutex<Credentials>,
     peers: Mutex<HashMap<IpAddr, PeerWindow>>,
     devices: Devices,
+    secure: bool,
 }
 
 impl Access {
-    pub(crate) fn new(devices: Devices) -> Self {
+    pub(crate) fn new(devices: Devices, secure: bool) -> Self {
         Self {
             devices,
+            secure,
             ..Self::default()
         }
     }
@@ -129,7 +131,7 @@ impl Access {
             return None;
         }
         drop(peers);
-        let token = self.devices.issue()?;
+        let token = self.devices.issue(self.secure)?;
         if let Some(invite) = &mut credentials.invite {
             invite.credential.expires = now;
         }
@@ -137,7 +139,7 @@ impl Access {
     }
 
     pub(crate) fn session_is_valid(&self, presented: &str) -> bool {
-        decode(presented).is_some_and(|token| self.devices.authorizes(&token))
+        decode(presented).is_some_and(|token| self.devices.authorizes(&token, self.secure))
     }
 
     pub(crate) fn allow_request(&self, peer: IpAddr) -> bool {
@@ -165,7 +167,7 @@ impl Access {
         let Ok(mut credentials) = self.credentials.lock() else {
             return false;
         };
-        if self.devices.revoke().is_err() {
+        if self.devices.revoke_all().is_err() {
             return false;
         }
         *credentials = Credentials::default();

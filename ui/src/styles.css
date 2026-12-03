@@ -182,6 +182,12 @@ p {
   color: var(--link);
   overflow-wrap: anywhere;
 }
+.https-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
 .primary,
 .secondary {
   box-sizing: border-box;
@@ -425,6 +431,27 @@ input::placeholder {
 }
 .pair-alternative .copy-link {
   margin-top: 10px;
+}
+.paired-devices {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+.paired-devices li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--control-border);
+}
+.paired-devices small {
+  display: block;
+  color: var(--quiet);
+}
+.paired-empty {
+  margin-top: 8px;
 }
 .secret-name {
   overflow-wrap: anywhere;

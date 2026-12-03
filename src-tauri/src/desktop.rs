@@ -1,11 +1,15 @@
 use std::{
     fs::{self, File, OpenOptions},
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
 use serde::Serialize;
-use skipsharer_server::{Devices, LanServer, Library, LocalItem, PairingInvite, SecretInvite};
+use skipsharer_server::{
+    DeviceSummary, Devices, LanServer, Library, LocalItem, NetworkConfig, PairingInvite,
+    SecretInvite,
+};
 use tauri::{
     AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
@@ -14,6 +18,11 @@ use tauri::{
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::{Semaphore, oneshot};
 use uuid::Uuid;
+
+mod https;
+mod network;
+use https::{HttpsProfile, HttpsStatus};
+use network::NetworkState;
 
 const WINDOW: &str = "main";
 const SERVER_UNAVAILABLE: &str = "O controle de compartilhamento está indisponível.";
@@ -27,6 +36,9 @@ struct Desktop {
 struct LocalState {
     library: Library,
     devices: Devices,
+    network: NetworkState,
+    https: HttpsProfile,
+    recovery_notice: Option<String>,
     lock: Mutex<Option<File>>,
 }
 
@@ -61,6 +73,13 @@ impl Desktop {
             .acquire()
             .await
             .map_err(|_| SERVER_UNAVAILABLE.to_owned())?;
+        if let Ok(local) = self.local() {
+            local.network.set_automatic(false);
+        }
+        self.stop_listener().await
+    }
+
+    async fn stop_listener(&self) -> Result<(), String> {
         let server = self.server()?.take();
         if let Some(server) = server {
             server.stop().await.map_err(|error| error.to_string())?;
@@ -74,7 +93,13 @@ struct Snapshot {
     ready: bool,
     items: Vec<LocalItem>,
     address: Option<String>,
+    origin: Option<String>,
+    https: HttpsStatus,
     secret: Option<SecretInvite>,
+    network: NetworkConfig,
+    reconnecting: bool,
+    recovery_notice: Option<String>,
+    devices: Vec<DeviceSummary>,
 }
 
 #[derive(Serialize)]
@@ -90,7 +115,13 @@ fn snapshot(desktop: State<'_, Desktop>) -> Result<Snapshot, String> {
             ready: false,
             items: Vec::new(),
             address: None,
+            origin: None,
+            https: HttpsStatus::Disabled,
             secret: None,
+            network: NetworkConfig::default(),
+            reconnecting: false,
+            recovery_notice: None,
+            devices: Vec::new(),
         });
     }
     let local = desktop.local()?;
@@ -103,6 +134,15 @@ fn snapshot(desktop: State<'_, Desktop>) -> Result<Snapshot, String> {
             .list_local()
             .map_err(|error| error.to_string())?,
         address: running.map(|server| server.address().to_string()),
+        origin: running.map(LanServer::origin),
+        https: local.https.status(),
+        network: local.network.config()?,
+        reconnecting: running.is_none() && local.network.is_automatic(),
+        recovery_notice: local.recovery_notice.clone(),
+        devices: local
+            .devices
+            .list()
+            .map_err(|_| "Não foi possível consultar aparelhos pareados.")?,
         secret: running
             .map(LanServer::secret_invite)
             .transpose()
@@ -113,11 +153,9 @@ fn snapshot(desktop: State<'_, Desktop>) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn suggest_lan_ip() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(skipsharer_windows_network::suggest_ipv4)
+    network::suggest()
         .await
-        .map_err(|_| "Não foi possível detectar o endereço de rede.".to_owned())?
         .map(|ip| ip.map(|address| address.to_string()))
-        .map_err(|_| "Não foi possível detectar o endereço de rede.".to_owned())
 }
 
 #[tauri::command]
@@ -234,15 +272,34 @@ async fn set_shared(app: AppHandle, id: String, shared: bool) -> Result<(), Stri
 }
 
 #[tauri::command]
-async fn start_server(app: AppHandle, ip: String, port: u16) -> Result<(), String> {
+async fn revalidate_files(app: AppHandle) -> Result<(), String> {
+    app.state::<Desktop>()
+        .local()?
+        .library
+        .revalidate()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn start_server(
+    app: AppHandle,
+    ip: String,
+    port: u16,
+    automatic: Option<bool>,
+) -> Result<(), String> {
     let desktop = app.state::<Desktop>();
-    let ip = ip
-        .trim()
-        .parse::<IpAddr>()
-        .map_err(|_| "Informe o endereço IP privado deste PC.")?;
-    if port == 0 {
-        return Err("Informe uma porta entre 1 e 65535.".to_owned());
-    }
+    let port = NonZeroU16::new(port).ok_or("Informe uma porta entre 1 e 65535.")?;
+    let ip = if automatic == Some(true) {
+        None
+    } else {
+        Some(
+            ip.trim()
+                .parse::<IpAddr>()
+                .map_err(|_| "Informe o endereço IP privado deste PC.")?,
+        )
+    };
+    let config = NetworkConfig { ip, port };
     let _lifecycle = desktop
         .lifecycle
         .acquire()
@@ -256,14 +313,27 @@ async fn start_server(app: AppHandle, ip: String, port: u16) -> Result<(), Strin
         return Err("Pare o servidor LAN antes de trocar o endereço.".to_owned());
     }
     let local = desktop.local()?;
-    let server = LanServer::start_with_devices(
+    let bind_ip = match ip {
+        Some(ip) => ip,
+        None => network::suggest()
+            .await?
+            .ok_or("Conecte o PC a uma rede privada para iniciar.")?,
+    };
+    desktop.stop_listener().await?;
+    let server = LanServer::start_with_transport(
         local.library.clone(),
         local.devices.clone(),
-        SocketAddr::new(ip, port),
+        SocketAddr::new(bind_ip, port.get()),
+        local.https.identity()?,
     )
     .await
     .map_err(|error| error.to_string())?;
+    if let Err(error) = local.network.save(config).await {
+        report(server.stop().await);
+        return Err(error);
+    }
     *desktop.server()? = Some(server);
+    local.network.set_automatic(ip.is_none());
     Ok(())
 }
 
@@ -305,12 +375,32 @@ fn close_pairing(desktop: State<'_, Desktop>) -> Result<(), String> {
 #[tauri::command]
 async fn revoke_devices(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Desktop>();
+        if let Some(server) = desktop.server()?.as_ref() {
+            return server.revoke_devices().map_err(|error| error.to_string());
+        }
+        desktop
+            .local()?
+            .devices
+            .revoke_all()
+            .map_err(|_| "Não foi possível revogar os pareamentos.".to_owned())
+    })
+    .await
+    .map_err(|_| SERVER_UNAVAILABLE.to_owned())?
+}
+
+#[tauri::command]
+async fn revoke_device(app: AppHandle, id: String) -> Result<(), String> {
+    if id.len() != 43 {
+        return Err("Aparelho inválido.".to_owned());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
         app.state::<Desktop>()
-            .server()?
-            .as_ref()
-            .ok_or("O compartilhamento está pausado.")?
-            .revoke_devices()
-            .map_err(|error| error.to_string())
+            .local()?
+            .devices
+            .revoke_one(&id)
+            .map_err(|_| "Não foi possível revogar o aparelho.".to_owned())?;
+        Ok(())
     })
     .await
     .map_err(|_| SERVER_UNAVAILABLE.to_owned())?
@@ -335,18 +425,31 @@ fn load_local_state(app: AppHandle) {
             lock.try_lock().map_err(|_| {
                 "Outra instância do SkipSharer está usando os dados deste perfil.".to_owned()
             })?;
-            let library =
-                Library::load(directory.join("history.json")).map_err(|error| error.to_string())?;
-            let devices = Devices::load(directory.join("devices.dat")).map_err(|_| {
-                "Não foi possível ler os pareamentos salvos neste perfil do Windows.".to_owned()
-            })?;
+            let (library, history_recovered) =
+                Library::load_recovering(directory.join("history.json"))
+                    .map_err(|error| error.to_string())?;
+            let (devices, devices_recovered) =
+                Devices::load_recovering(directory.join("devices.dat")).map_err(|_| {
+                    "Não foi possível ler os pareamentos salvos neste perfil do Windows.".to_owned()
+                })?;
+            let mut notices = Vec::new();
+            if history_recovered {
+                notices.push("Confira a biblioteca. O histórico principal estava indisponível e o SkipSharer tentou recuperar a cópia local.");
+            }
+            if devices_recovered {
+                notices.push("O registro de pareamentos estava ilegível. Uma cópia foi preservada. Pareie os aparelhos novamente.");
+            }
             Ok(LocalState {
                 library,
                 devices,
+                network: NetworkState::load(directory.join("network.json")),
+                https: HttpsProfile::load(directory.join("https.dat")),
+                recovery_notice: (!notices.is_empty()).then(|| notices.join(" ")),
                 lock: Mutex::new(Some(lock)),
             })
         })();
         let _ = app.state::<Desktop>().data.set(loaded);
+        tauri::async_runtime::spawn(network::monitor(app.clone()));
         if let Some(window) = app.get_webview_window(WINDOW) {
             report(window.eval("window.dispatchEvent(new Event('skipsharer-refresh'))"));
         }
@@ -418,12 +521,16 @@ pub(crate) fn run() -> tauri::Result<()> {
             cancel_secret,
             remove_file,
             set_shared,
+            revalidate_files,
             start_server,
+            https::import_https,
+            https::disable_https,
             stop_server,
             pairing_invite,
             current_pairing,
             close_pairing,
-            revoke_devices
+            revoke_devices,
+            revoke_device
         ])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;

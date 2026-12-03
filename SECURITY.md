@@ -21,7 +21,7 @@ Se o formulário estiver indisponível, abra uma issue pedindo um canal privado 
 
 **Fora de escopo declarado:** atacante com controle do roteador (MITM ativo em HTTP puro); malware no PC; usuário que compartilha o que não deveria.
 
-**Limitação assumida (documentar na UI e no README):** o tráfego na LAN é HTTP puro (sem TLS). Quem escuta a Wi-Fi pode ver o conteúdo transferido. Mitigação: usar redes confiáveis, token curto, expiração. HTTPS local está no backlog (F-212).
+**Transporte na LAN:** em HTTPS, o navegador valida a cadeia e o IP do certificado apresentado pelo servidor. O app mantém os limites por IP durante o handshake. O modo HTTP deixa o tráfego exposto à interceptação e deve ser usado em redes confiáveis.
 
 ## 1. Arquitetura de superfície mínima
 
@@ -53,7 +53,7 @@ Se o formulário estiver indisponível, abra uma issue pedindo um canal privado 
 | S-301 | Tokens e PIN vêm de **RNG do SO** (`getrandom`/`rand::rngs::OsRng`). Token: 32 bytes, codificação URL-safe base64 sem padding. Nada de UUID como segredo, nem tempo, nem contador |
 | S-302 | Comparação em **tempo constante** (`subtle::ConstantTimeEq`) e sobre valores de tamanho fixo |
 | S-303 | Todo token tem **expiração** e é invalidado no uso (pareamento) ou conforme a máquina de estados (secreto). Armazenado só em memória |
-| S-304 | **Pareamento (F-207):** o QR carrega token de pareamento de curta duração (ex.: 2 min, uso único). Em troca, o servidor emite um **cookie de dispositivo** aleatório (`HttpOnly; SameSite=Strict; Path=/`; `Secure` não se aplica em HTTP puro, documentar). Rotas de biblioteca exigem esse cookie. A UI lista aparelhos pareados e permite revogar |
+| S-304 | **Pareamento (F-207):** o convite de dois minutos e uso único emite um **cookie de dispositivo** aleatório (`HttpOnly; SameSite=Strict; Path=/`). Em HTTPS, o cookie usa `Secure` e prefixo `__Host-`. A mudança de protocolo revoga os verificadores antes de aceitar pedidos. O cookie comprova posse da credencial, sem vínculo com uma chave de cliente |
 | S-305 | O token **nunca** vai para logs, mensagens de erro, `Referer` ou histórico. Após pareamento o token na URL é trocado por redirect para uma URL limpa (evita vazar via histórico do navegador) |
 | S-306 | PIN alternativo: 6 dígitos, expira em 2 min, no máximo 5 tentativas por emissão, invalidado após tentativas esgotadas |
 | S-307 | O ID de item (UUID v4) **não é segredo**; autorização é feita pelo cookie de dispositivo. UUID só evita expor caminho e enumeração trivial |
