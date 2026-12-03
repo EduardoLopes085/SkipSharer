@@ -13,3 +13,5 @@ O PIN e o link de pareamento resgatam o mesmo convite. O envio secreto usa um co
 `src-tauri/` conecta a biblioteca e o servidor ao desktop por IPC. O catálogo e os verificadores de pareamento são salvos separadamente no perfil Windows. O servidor incorpora os recursos locais de `web/`.
 
 O desktop guarda apenas a opção visual de tema no armazenamento local do WebView. A opção Sistema acompanha o esquema de cores do Windows.
+
+A configuração LAN é persistida no perfil Windows. O modo automático reavalia o IP enquanto o servidor estiver habilitado. Os downloads comuns aceitam um intervalo HTTP por requisição.

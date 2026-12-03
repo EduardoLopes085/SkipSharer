@@ -1,5 +1,4 @@
 use std::{
-    fs::Metadata,
     io::SeekFrom,
     net::{IpAddr, SocketAddr},
     pin::Pin,
@@ -8,7 +7,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::UNIX_EPOCH,
 };
 
 use axum::{
@@ -29,17 +27,20 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::{
-    devices::SESSION_TTL, lan::host_matches, library::Library, secrets::Transfer, sessions::Access,
-    thumbnails::Thumbnails,
+    devices::SESSION_TTL, lan::host_matches, library::Library, ranges, secrets::Transfer,
+    sessions::Access, thumbnails::Thumbnails,
 };
 
 const SESSION_COOKIE: &str = "skipsharer_session";
 const SECRET_COOKIE: &str = "skipsharer_recipient";
+const TLS_SESSION_COOKIE: &str = "__Host-skipsharer_session";
+const TLS_SECRET_COOKIE: &str = "__Secure-skipsharer_recipient";
 const BUFFER: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
     pub(crate) bind: SocketAddr,
+    pub(crate) secure: bool,
     pub(crate) library: Library,
     pub(crate) access: Arc<Access>,
     pub(crate) downloads: Arc<Semaphore>,
@@ -80,7 +81,7 @@ async fn guard(
     let matched = hosts
         .next()
         .and_then(|host| host.to_str().ok())
-        .is_some_and(|host| host_matches(host, state.bind));
+        .is_some_and(|host| host_matches(host, state.bind, if state.secure { 443 } else { 80 }));
     let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
     let has_body = headers.contains_key(header::TRANSFER_ENCODING)
         || lengths.next().is_some_and(|length| length != "0")
@@ -145,6 +146,7 @@ async fn pair(
     Extension(peer): Extension<Peer>,
     Path(token): Path<String>,
 ) -> Response {
+    let secure = state.secure;
     let Ok(Some(session)) =
         tokio::task::spawn_blocking(move || state.access.pair(peer.0, &token)).await
     else {
@@ -154,7 +156,7 @@ async fn pair(
         StatusCode::SEE_OTHER,
         [
             (header::LOCATION, "/"),
-            (header::SET_COOKIE, &session_cookie(&session)),
+            (header::SET_COOKIE, &session_cookie(&session, secure)),
         ],
     )
         .into_response()
@@ -177,6 +179,7 @@ async fn pair_pin(
     if pins.next().is_some() {
         return unauthorized();
     }
+    let secure = state.secure;
     let Ok(Some(session)) =
         tokio::task::spawn_blocking(move || state.access.pair_pin(peer.0, &pin)).await
     else {
@@ -184,20 +187,42 @@ async fn pair_pin(
     };
     (
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, session_cookie(&session))],
+        [(header::SET_COOKIE, session_cookie(&session, secure))],
     )
         .into_response()
 }
 
-fn session_cookie(session: &str) -> String {
+fn session_name(secure: bool) -> &'static str {
+    if secure {
+        TLS_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
+
+fn secret_name(secure: bool) -> &'static str {
+    if secure {
+        TLS_SECRET_COOKIE
+    } else {
+        SECRET_COOKIE
+    }
+}
+
+fn secure_attribute(secure: bool) -> &'static str {
+    if secure { "; Secure" } else { "" }
+}
+
+fn session_cookie(session: &str, secure: bool) -> String {
     format!(
-        "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        SESSION_TTL.as_secs()
+        "{}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        session_name(secure),
+        SESSION_TTL.as_secs(),
+        secure_attribute(secure),
     )
 }
 
 async fn list(headers: HeaderMap, State(state): State<HttpState>) -> Response {
-    if !paired(&headers, &state.access) {
+    if !paired(&headers, &state) {
         return unauthorized();
     }
     match state.library.list() {
@@ -211,7 +236,7 @@ async fn thumbnail(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Response {
-    if !paired(&headers, &state.access) {
+    if !paired(&headers, &state) {
         return unauthorized();
     }
     let Ok(id) = Uuid::parse_str(&id) else {
@@ -228,7 +253,7 @@ async fn download(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Response {
-    if !paired(&headers, &state.access) {
+    if !paired(&headers, &state) {
         return unauthorized();
     }
     let Ok(id) = Uuid::parse_str(&id) else {
@@ -243,21 +268,43 @@ async fn download(
         Err(_) => return unavailable(),
     };
     let size = metadata.len();
-    attachment_response(
-        tokio::fs::File::from_std(file),
+    let version = ranges::file_version(&metadata, Some(id));
+    let range = if ranges::if_range_matches(&headers, &version) {
+        match ranges::requested(&headers, size) {
+            Ok(range) => range,
+            Err(()) => return ranges::unsatisfiable(size),
+        }
+    } else {
+        None
+    };
+    let mut file = tokio::fs::File::from_std(file);
+    if let Some(range) = range
+        && range.start > 0
+        && file.seek(SeekFrom::Start(range.start)).await.is_err()
+    {
+        return unavailable();
+    }
+    let mut response = attachment_response(
+        file,
         &item.name,
         item.mime,
-        size,
+        range.map_or(size, ranges::ByteRange::length),
         permit,
         None,
-    )
+    );
+    ranges::set_headers(&mut response, &version, range, size);
+    response
 }
 
 async fn claim_secret(State(state): State<HttpState>, Path(token): Path<String>) -> Response {
     let Some(recipient) = state.library.secrets.claim(&token) else {
         return not_found();
     };
-    let cookie = format!("{SECRET_COOKIE}={recipient}; HttpOnly; SameSite=Strict; Path=/secret");
+    let cookie = format!(
+        "{}={recipient}; HttpOnly; SameSite=Strict; Path=/secret{}",
+        secret_name(state.secure),
+        secure_attribute(state.secure)
+    );
     (
         StatusCode::SEE_OTHER,
         [(header::LOCATION, "/secret"), (header::SET_COOKIE, &cookie)],
@@ -275,7 +322,9 @@ async fn download_secret(
     Extension(monitor): Extension<Arc<TransferMonitor>>,
 ) -> Response {
     let secrets = &state.library.secrets;
-    let Some(key) = cookie(&headers, SECRET_COOKIE).filter(|key| secrets.claimed_by(key)) else {
+    let Some(key) =
+        cookie(&headers, secret_name(state.secure)).filter(|key| secrets.claimed_by(key))
+    else {
         return not_found();
     };
     let Ok(permit) = Arc::clone(&state.downloads).try_acquire_owned() else {
@@ -290,43 +339,26 @@ async fn download_secret(
         return not_found();
     };
     let total = metadata.len();
-    let version = file_version(&metadata);
+    let version = ranges::file_version(&metadata, None);
     let can_resume = lease.offset > 0
-        && version.as_ref().is_some_and(|etag| {
-            lease.version == *etag
-                && headers
-                    .get(header::IF_RANGE)
-                    .is_none_or(|value| value == etag)
-        });
-    let mut ranges = headers.get_all(header::RANGE).iter();
-    let range = match ranges.next().filter(|_| can_resume) {
-        Some(value) => {
-            let Some(range) = value
-                .to_str()
-                .ok()
-                .filter(|_| ranges.next().is_none())
-                .and_then(|value| byte_range(value, total))
-            else {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                )
-                    .into_response();
-            };
+        && lease.version == version
+        && ranges::if_range_matches(&headers, &version);
+    let range = if can_resume {
+        match ranges::requested(&headers, total) {
             // A final range completes the delivery only if the prefix was already sent.
-            (range.0 <= lease.offset).then_some(range)
+            Ok(range) => range.filter(|range| range.start <= lease.offset),
+            Err(()) => return ranges::unsatisfiable(total),
         }
-        None => None,
+    } else {
+        None
     };
-    let (start, end) = range.unwrap_or((0, total));
-    let length = end - start;
+    let start = range.map_or(0, |range| range.start);
+    let length = range.map_or(total, ranges::ByteRange::length);
     let mut file = tokio::fs::File::from_std(file);
     if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
         return not_found();
     }
-    let progress = lease
-        .transfer
-        .track(version.clone().unwrap_or_default(), start, length, total);
+    let progress = lease.transfer.track(version.clone(), start, length, total);
     let sender = monitor.0.lock().ok().and_then(|mut sender| sender.take());
     if !sender.is_some_and(|sender| sender.send(lease.transfer).is_ok()) {
         return unavailable();
@@ -339,43 +371,8 @@ async fn download_secret(
         permit,
         Some(progress),
     );
-    let response_headers = response.headers_mut();
-    if let Some(version) = version.and_then(|value| value.parse().ok()) {
-        response_headers.insert(header::ETAG, version);
-        response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    }
-    if range.is_some() {
-        if let Ok(value) = format!("bytes {start}-{}/{total}", end - 1).parse() {
-            response_headers.insert(header::CONTENT_RANGE, value);
-        }
-        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-    }
+    ranges::set_headers(&mut response, &version, range, total);
     response
-}
-
-fn file_version(metadata: &Metadata) -> Option<String> {
-    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(format!(
-        "\"{:x}-{:x}\"",
-        metadata.len(),
-        modified.as_nanos()
-    ))
-}
-
-// Returns [start, end) for a single HTTP byte range.
-fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
-    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
-    if start.is_empty() {
-        let suffix = end.parse::<u64>().ok()?;
-        return (suffix > 0 && size > 0).then_some((size.saturating_sub(suffix), size));
-    }
-    let start = start.parse::<u64>().ok()?;
-    let end = if end.is_empty() {
-        size
-    } else {
-        end.parse::<u64>().ok()?.saturating_add(1).min(size)
-    };
-    (start < end).then_some((start, end))
 }
 
 fn attachment_response(
@@ -426,8 +423,9 @@ impl HttpBody for DownloadBody {
     }
 }
 
-fn paired(headers: &HeaderMap, access: &Access) -> bool {
-    cookie(headers, SESSION_COOKIE).is_some_and(|value| access.session_is_valid(value))
+fn paired(headers: &HeaderMap, state: &HttpState) -> bool {
+    cookie(headers, session_name(state.secure))
+        .is_some_and(|value| state.access.session_is_valid(value))
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -506,7 +504,20 @@ fn download_busy() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::attachment;
+    use super::{attachment, session_cookie};
+
+    #[test]
+    fn https_cookie_is_host_only_and_disjoint_from_http() {
+        let secure = session_cookie("test", true);
+        assert!(secure.starts_with("__Host-skipsharer_session="));
+        assert!(secure.contains("; Secure"));
+        assert!(secure.contains("; HttpOnly"));
+        assert!(secure.contains("; Path=/"));
+        assert!(!secure.contains("Domain="));
+        let plain = session_cookie("test", false);
+        assert!(plain.starts_with("skipsharer_session="));
+        assert!(!plain.contains("; Secure"));
+    }
 
     #[test]
     fn attachment_encodes_unicode_and_blocks_header_delimiters() {

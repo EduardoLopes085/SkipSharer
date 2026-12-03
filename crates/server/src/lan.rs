@@ -16,11 +16,11 @@ pub(crate) fn private_peer(ip: IpAddr) -> Option<IpAddr> {
     allowed.then_some(ip)
 }
 
-pub(crate) fn host_matches(host: &str, address: SocketAddr) -> bool {
+pub(crate) fn host_matches(host: &str, address: SocketAddr, default_port: u16) -> bool {
     if let Ok(host) = host.parse::<SocketAddr>() {
         return host == address;
     }
-    if address.port() != 80 {
+    if address.port() != default_port {
         return false;
     }
     let bare = host
@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn host_must_identify_the_bound_ip_and_port() -> Result<(), std::net::AddrParseError> {
         let lan = "192.168.1.5:8080".parse()?;
-        assert!(host_matches("192.168.1.5:8080", lan));
+        assert!(host_matches("192.168.1.5:8080", lan, 80));
         for host in [
             "192.168.1.5",
             "192.168.1.5:80",
@@ -102,11 +102,13 @@ mod tests {
             "example.com:8080",
             "192.168.1.5:8080@example.com",
         ] {
-            assert!(!host_matches(host, lan), "{host}");
+            assert!(!host_matches(host, lan, 80), "{host}");
         }
-        assert!(host_matches("192.168.1.5", "192.168.1.5:80".parse()?));
-        assert!(host_matches("[fd00::1]", "[fd00::1]:80".parse()?));
-        assert!(!host_matches("fd00::1", "[fd00::1]:80".parse()?));
+        assert!(host_matches("192.168.1.5", "192.168.1.5:80".parse()?, 80));
+        assert!(host_matches("192.168.1.5", "192.168.1.5:443".parse()?, 443));
+        assert!(!host_matches("192.168.1.5", "192.168.1.5:80".parse()?, 443));
+        assert!(host_matches("[fd00::1]", "[fd00::1]:80".parse()?, 80));
+        assert!(!host_matches("fd00::1", "[fd00::1]:80".parse()?, 80));
         Ok(())
     }
 }

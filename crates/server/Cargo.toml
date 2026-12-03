@@ -18,6 +18,7 @@ skipsharer-core = { path = "../core" }
 subtle = "=2.6.1"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "=0.7.20", features = ["io"] }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 

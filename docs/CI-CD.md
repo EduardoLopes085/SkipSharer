@@ -1,6 +1,6 @@
 # Integração e entrega contínuas
 
-**CI** é o processo que roda verificações quando um PR é aberto ou atualizado e quando há um push em `main`. Uma execução semanal também consulta avisos de segurança publicados desde a última mudança. **Entrega** é o processo que compila o instalador a partir de uma versão marcada e o coloca em um rascunho para revisão.
+**CI** roda quando um PR é aberto ou atualizado para `main` ou `develop` e quando há um push nessas branches. Uma execução semanal também consulta avisos de segurança publicados desde a última mudança. **Entrega** compila o instalador a partir de uma versão marcada e o coloca em um rascunho para revisão.
 
 ## Como a CI entra em funcionamento
 

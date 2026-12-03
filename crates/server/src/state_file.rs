@@ -43,3 +43,18 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
+
+pub(crate) fn preserve_invalid(path: &Path, prefix: &str) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let backup = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".bak")
+        .tempfile_in(parent)?
+        .into_temp_path()
+        .keep()?;
+    let renamed = fs::rename(path, &backup);
+    if renamed.is_err() {
+        drop(fs::remove_file(backup));
+    }
+    renamed
+}

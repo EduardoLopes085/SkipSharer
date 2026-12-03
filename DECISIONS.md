@@ -34,10 +34,11 @@ Formato: `D-nnn · status · decisão · por quê · consequência`. Não reescr
 
 **D-015 · Tauri 2 e React para a primeira interface desktop.** O usuário aprovou a stack para Windows e a implementação direta em código. Medições de abertura e RAM seguem os critérios de `FEATURES.md`.
 
+**D-016 · HTTPS local opcional via Rustls.** O desktop importa PEM e protege a chave com DPAPI. O navegador exige uma cadeia confiável e o IP no SAN. A mudança de protocolo invalida os pareamentos persistidos.
+
 ## Em aberto (decidir antes de implementar o item indicado)
 
 - **O-001 · Range:** usar `tower-http::ServeFile` (se suportar Range/If-Range corretamente) ou implementação própria em `range.rs`? **Fazer um spike com testes** (F-204) antes. Hipótese: própria, por causa de ETag customizado, cookie de dispositivo e secreto.
-- **O-003 · HTTPS local** (certificado autoassinado/CA local) — F-212.
 - **O-004 · Licença:** MIT vs Apache-2.0 (ou dupla).
 - **O-005 · Assinatura de código do Windows** (SmartScreen).
 - **O-006 · `panic = abort` vs `unwind`** em release (depende de `CatchPanicLayer`; S-906).

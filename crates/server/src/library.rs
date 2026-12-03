@@ -1,8 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt,
     fs::Metadata,
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -122,11 +123,19 @@ impl Library {
     /// # Errors
     /// Returns an error if the history and any backup cannot be read.
     pub fn load(history: PathBuf) -> Result<Self, LibraryError> {
-        let items = match read_history(&history) {
-            Ok(Some(items)) => items,
-            Err(_) => read_history(&history.with_extension("bak"))?.ok_or(LibraryError::Storage)?,
-            Ok(None) => read_history(&history.with_extension("bak"))?.unwrap_or_default(),
-        };
+        Self::load_profile(history, false).map(|(library, _)| library)
+    }
+
+    /// Recovers from a usable backup, or preserves unreadable data and starts empty.
+    /// # Errors
+    /// Returns an error for unsupported versions, ordinary I/O failures or failed preservation.
+    pub fn load_recovering(history: PathBuf) -> Result<(Self, bool), LibraryError> {
+        Self::load_profile(history, true)
+    }
+
+    fn load_profile(history: PathBuf, recover: bool) -> Result<(Self, bool), LibraryError> {
+        let (items, recovered) =
+            restore_history(&history, recover).map_err(|_| LibraryError::Storage)?;
         let mut keys = HashSet::new();
         let mut ids = HashSet::new();
         let entries = items
@@ -161,11 +170,14 @@ impl Library {
                 })
             })
             .collect();
-        Ok(Self {
-            entries: Arc::new(Mutex::new(entries)),
-            history: Some(Arc::new(history)),
-            ..Self::default()
-        })
+        Ok((
+            Self {
+                entries: Arc::new(Mutex::new(entries)),
+                history: Some(Arc::new(history)),
+                ..Self::default()
+            },
+            recovered,
+        ))
     }
 
     /// Registers a manually selected file. A duplicate keeps its original ID.
@@ -317,6 +329,38 @@ impl Library {
             .collect())
     }
 
+    /// Checks registered paths from a blocking worker without rewriting the history.
+    /// # Errors
+    /// Returns an error if the library or its worker is unavailable.
+    pub async fn revalidate(&self) -> Result<(), LibraryError> {
+        let paths: Vec<_> = self
+            .entries()?
+            .iter()
+            .map(|entry| (entry.item.id, entry.path.clone()))
+            .collect();
+        let mut checked = tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(|(id, path)| (id, path.open().ok().map(|(_, metadata)| metadata.len())))
+                .collect::<HashMap<_, _>>()
+        })
+        .await
+        .map_err(|_| LibraryError::Unavailable)?;
+        let _mutation = self.mutations.lock().await;
+        for entry in self.entries()?.iter_mut() {
+            if let Some(size) = checked.remove(&entry.item.id) {
+                if let Some(size) = size {
+                    entry.status = ShareStatus::Active;
+                    entry.item.size = size;
+                    entry.item.thumb = thumbnails::eligible(&entry.item.name, size);
+                } else {
+                    entry.status = ShareStatus::Missing;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pauses or resumes sharing an existing entry without changing its identity.
     /// # Errors
     /// Returns an error if the library is unavailable.
@@ -422,13 +466,67 @@ fn shared_item(id: Uuid, path: &ShareablePath, size: u64) -> SharedItem {
     }
 }
 
-fn read_history(path: &Path) -> Result<Option<Vec<HistoryItem>>, LibraryError> {
-    let bytes = state_file::read(path, MAX_HISTORY_BYTES).map_err(|_| LibraryError::Storage)?;
+fn restore_history(path: &Path, recover: bool) -> io::Result<(Vec<HistoryItem>, bool)> {
+    let current = history_state(path)?;
+    if let HistoryState::Items(items) = current {
+        return Ok((items, false));
+    }
+    let backup_path = path.with_extension("bak");
+    let backup = history_state(&backup_path)?;
+    if matches!(
+        (&current, &backup),
+        (HistoryState::Missing, HistoryState::Missing)
+    ) {
+        return Ok((Vec::new(), false));
+    }
+    if recover && matches!(current, HistoryState::Invalid) {
+        state_file::preserve_invalid(path, "history-invalid-")?;
+    }
+    match backup {
+        HistoryState::Items(items) => Ok((items, true)),
+        HistoryState::Invalid if recover => {
+            state_file::preserve_invalid(&backup_path, "history-invalid-")?;
+            Ok((Vec::new(), true))
+        }
+        HistoryState::Missing if recover => Ok((Vec::new(), true)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no readable history",
+        )),
+    }
+}
+
+enum HistoryState {
+    Items(Vec<HistoryItem>),
+    Missing,
+    Invalid,
+}
+
+fn history_state(path: &Path) -> io::Result<HistoryState> {
+    match read_history(path) {
+        Ok(Some(items)) => Ok(HistoryState::Items(items)),
+        Ok(None) => Ok(HistoryState::Missing),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(HistoryState::Invalid),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_history(path: &Path) -> io::Result<Option<Vec<HistoryItem>>> {
+    let bytes = state_file::read(path, MAX_HISTORY_BYTES)?;
     let Some(bytes) = bytes else { return Ok(None) };
     let history = serde_json::from_slice::<History<serde_json::Value>>(&bytes)
-        .map_err(|_| LibraryError::Storage)?;
-    if history.version != 1 || history.items.len() > MAX_ITEMS {
-        return Err(LibraryError::Storage);
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if history.version != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported history version",
+        ));
+    }
+    if history.items.len() > MAX_ITEMS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many history items",
+        ));
     }
     Ok(Some(
         history
@@ -459,4 +557,50 @@ async fn register(input: String) -> Result<(ShareablePath, Metadata), LibraryErr
         .await
         .map_err(|_| LibraryError::Unavailable)?
         .map_err(LibraryError::File)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revalidation_updates_missing_files_without_removing_history()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("test.txt");
+        std::fs::write(&file, b"shared")?;
+        let library = Library::default();
+        library
+            .add_file(file.to_str().ok_or("invalid test path")?.to_owned())
+            .await?;
+        std::fs::remove_file(&file)?;
+        library.revalidate().await?;
+        assert!(library.list()?.is_empty());
+        assert_eq!(library.list_local()?.len(), 1);
+        std::fs::write(&file, b"restored")?;
+        library.revalidate().await?;
+        assert_eq!(library.list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preserves_invalid_data_and_refuses_to_replace_future_versions() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let history = directory.path().join("history.json");
+        let backup = history.with_extension("bak");
+        std::fs::write(&history, br#"{"version":1,"items":["#)?;
+        std::fs::write(&backup, br#"{"version":1,"items":[]}"#)?;
+        let (items, recovered) = restore_history(&history, true)?;
+        assert!(recovered && items.is_empty());
+        assert!(!history.exists());
+        assert!(backup.exists());
+        std::fs::write(&history, br#"{"version":2,"items":[]}"#)?;
+        let result = restore_history(&history, true);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        assert!(history.exists());
+        Ok(())
+    }
 }

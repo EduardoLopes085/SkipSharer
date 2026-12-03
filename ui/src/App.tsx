@@ -20,7 +20,13 @@ type Snapshot = {
   ready: boolean;
   items: Item[];
   address: string | null;
+  origin: string | null;
+  https: "disabled" | "configured" | "invalid";
   secret: Secret | null;
+  network: { ip: string | null; port: number };
+  reconnecting: boolean;
+  recovery_notice: string | null;
+  devices: { id: string; expires_at: number }[];
 };
 type Selection = { selected: number; errors: string[] };
 type Invite = {
@@ -57,6 +63,8 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const [sharingOnly, setSharingOnly] = useState(false);
   const [ip, setIp] = useState("");
   const ipEdited = useRef(false);
+  const loadedNetwork = useRef(false);
+  const [manualIp, setManualIp] = useState(false);
   const [detectingIp, setDetectingIp] = useState(false);
   const [port, setPort] = useState("8787");
   const [invite, setInvite] = useState<Invite>();
@@ -66,6 +74,8 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const linkField = useRef<HTMLInputElement>(null);
   const secretField = useRef<HTMLInputElement>(null);
   const address = snapshot?.address ?? null;
+  const origin = snapshot?.origin ?? null;
+  const reconnecting = snapshot?.reconnecting ?? false;
   const secret = snapshot?.secret ?? null;
   const items = snapshot?.items ?? [];
   const visible = items.filter(
@@ -79,21 +89,35 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   const refresh = useCallback(async () => {
     const current = await invoke<Snapshot>("snapshot");
     setSnapshot(current);
-    if (!current.address) {
-      setInvite(undefined);
+    if (current.ready && !loadedNetwork.current) {
+      loadedNetwork.current = true;
+      ipEdited.current = current.network.ip !== null;
+      setManualIp(ipEdited.current);
+      setIp(current.network.ip ?? "");
+      setPort(String(current.network.port));
     }
+    setInvite((previous) =>
+      current.origin && previous?.link.startsWith(`${current.origin}/`)
+        ? previous
+        : undefined,
+    );
   }, []);
 
   useEffect(() => {
     if (!address || busy) return;
     let active = true;
     let timer = 0;
+    let lastLink: string | undefined;
     async function readPairing() {
       try {
         const current = await invoke<Invite | null>("current_pairing");
         if (active) {
           setInvite(current ?? undefined);
-          if (current) timer = window.setTimeout(readPairing, 900);
+          if (current?.link !== lastLink) {
+            lastLink = current?.link;
+            await refresh();
+          }
+          if (active && current) timer = window.setTimeout(readPairing, 900);
         }
       } catch (error) {
         if (active) {
@@ -107,7 +131,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [address, busy]);
+  }, [address, busy, refresh]);
 
   useEffect(() => {
     const update = () => {
@@ -146,8 +170,9 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
   }, []);
 
   useEffect(() => {
-    if (settings && !address && !ipEdited.current) void detectIp();
-  }, [settings, address, detectIp]);
+    if (snapshot?.ready && settings && !address && !reconnecting && !manualIp)
+      void detectIp();
+  }, [settings, snapshot?.ready, address, reconnecting, manualIp, detectIp]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -165,17 +190,18 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
 
   async function startPairing() {
     if (!address) {
-      const chosenIp =
-        ip.trim() || (await invoke<string | null>("suggest_lan_ip"));
-      if (!chosenIp) {
-        location.hash = "configuracoes";
-        throw "Informe o IPv4 da rede para iniciar o pareamento.";
-      }
-      setIp(chosenIp);
-      await invoke("start_server", { ip: chosenIp, port: Number(port) });
+      await startLan();
       await refresh();
     }
     setInvite(await invoke<Invite>("pairing_invite"));
+  }
+
+  function startLan() {
+    return invoke<void>("start_server", {
+      ip,
+      port: Number(port),
+      automatic: !manualIp,
+    });
   }
 
   function chooseFiles() {
@@ -242,7 +268,11 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         </nav>
         <span className={address ? "network online" : "network"}>
           <i key={address ? "online" : "paused"} aria-hidden="true" />
-          {address ? "LAN ativa" : "LAN pausada"}
+          {address
+            ? "LAN ativa"
+            : reconnecting
+              ? "Reconectando à LAN"
+              : "LAN pausada"}
         </span>
       </aside>
       <main className="workspace">
@@ -265,6 +295,11 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
             </button>
           )}
         </header>
+        {snapshot?.recovery_notice && (
+          <p className="feedback" role="status">
+            {snapshot.recovery_notice}
+          </p>
+        )}
         {error && (
           <p className="feedback error" role="alert">
             {error}
@@ -315,16 +350,22 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               >
                 <h2 id="network-title">Rede local</h2>
                 <p>
-                  O SkipSharer sugere o IPv4 do Wi-Fi ou Ethernet. Você pode
-                  editar o IP e a porta. Se o campo ficar vazio, consulte o IPv4
-                  com <code>ipconfig</code>.
+                  No modo automático, o servidor acompanha mudanças de IP. Edite
+                  o endereço para fixá-lo. As preferências são salvas ao
+                  iniciar.
                 </p>
+                {origin && (
+                  <p role="status">
+                    Servidor ativo em <code>{origin}</code>.
+                  </p>
+                )}
+                {reconnecting && (
+                  <p role="status">Tentando restabelecer o servidor LAN.</p>
+                )}
                 <form
                   onSubmit={(event) => {
                     event.preventDefault();
-                    void run(() =>
-                      invoke("start_server", { ip, port: Number(port) }),
-                    );
+                    void run(startLan);
                   }}
                 >
                   <label>
@@ -333,25 +374,27 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       value={ip}
                       onChange={(event) => {
                         ipEdited.current = true;
+                        setManualIp(true);
                         setIp(event.target.value);
                       }}
-                      disabled={Boolean(address)}
+                      disabled={Boolean(address) || reconnecting}
                       placeholder="192.168.1.20"
-                      required
+                      required={manualIp}
                     />
                   </label>
-                  {!address && (
+                  {!address && !reconnecting && (
                     <button
                       className="secondary"
                       type="button"
                       disabled={detectingIp || busy}
                       onClick={() => {
                         ipEdited.current = false;
+                        setManualIp(false);
                         setError("");
                         void detectIp();
                       }}
                     >
-                      {detectingIp ? "Detectando IP…" : "Detectar IP"}
+                      {detectingIp ? "Detectando IP…" : "Usar IP automático"}
                     </button>
                   )}
                   <label>
@@ -362,11 +405,11 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                       max="65535"
                       value={port}
                       onChange={(event) => setPort(event.target.value)}
-                      disabled={Boolean(address)}
+                      disabled={Boolean(address) || reconnecting}
                       required
                     />
                   </label>
-                  {address ? (
+                  {address || reconnecting ? (
                     <button
                       type="button"
                       className="secondary"
@@ -384,6 +427,71 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                     </button>
                   )}
                 </form>
+              </section>
+              <section
+                className="library settings"
+                aria-labelledby="https-title"
+              >
+                <h2 id="https-title">Segurança da conexão</h2>
+                {snapshot?.https === "configured" ? (
+                  <p>
+                    HTTPS configurado. O navegador precisa confiar no
+                    certificado e abrir pelo IP incluído nele.
+                  </p>
+                ) : snapshot?.https === "invalid" ? (
+                  <p role="alert">
+                    O certificado salvo está indisponível. Importe a cadeia e a
+                    chave novamente.
+                  </p>
+                ) : (
+                  <p>
+                    O servidor usa HTTP. Importe um certificado confiável para
+                    proteger o pareamento e os arquivos na rede.
+                  </p>
+                )}
+                {(address || reconnecting) && (
+                  <p>Pare o servidor LAN para alterar o modo de conexão.</p>
+                )}
+                <div className="https-actions">
+                  <button
+                    className="secondary"
+                    disabled={
+                      busy ||
+                      !snapshot?.ready ||
+                      Boolean(address) ||
+                      reconnecting
+                    }
+                    onClick={() =>
+                      void run(async () => {
+                        if (await invoke<boolean>("import_https")) {
+                          setMessage(
+                            "HTTPS configurado. Ao iniciar, os pareamentos antigos de HTTP serão revogados.",
+                          );
+                        }
+                      })
+                    }
+                  >
+                    {snapshot?.https === "configured"
+                      ? "Substituir certificado"
+                      : "Importar certificado e chave"}
+                  </button>
+                  {snapshot?.https !== "disabled" && snapshot?.ready && (
+                    <button
+                      className="text-button"
+                      disabled={busy || Boolean(address) || reconnecting}
+                      onClick={() =>
+                        void run(async () => {
+                          await invoke("disable_https");
+                          setMessage(
+                            "HTTP selecionado. O servidor revogará os pareamentos de HTTPS ao iniciar.",
+                          );
+                        })
+                      }
+                    >
+                      Voltar para HTTP
+                    </button>
+                  )}
+                </div>
               </section>
             </div>
           ) : (
@@ -412,6 +520,20 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                   {visible.length}{" "}
                   {visible.length === 1 ? "arquivo" : "arquivos"}
                 </span>
+                {items.length > 0 && (
+                  <button
+                    className="text-button"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        await invoke("revalidate_files");
+                        setMessage("Disponibilidade dos arquivos atualizada.");
+                      })
+                    }
+                  >
+                    Verificar arquivos
+                  </button>
+                )}
               </div>
               {!snapshot?.ready && !error ? (
                 <p className="empty">Carregando biblioteca…</p>
@@ -481,7 +603,7 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
               <h2 id="connection-title">Parear aparelho</h2>
               {address ? (
                 <>
-                  <p className="address">http://{address}</p>
+                  <p className="address">{origin}</p>
                   <p>
                     Abra este endereço no navegador de um aparelho na mesma rede
                     e toque em Iniciar pareamento.
@@ -546,34 +668,90 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
                   >
                     {invite ? "Encerrar pareamento" : "Iniciar pareamento"}
                   </button>
-                  <button
-                    className="text-button"
-                    disabled={busy}
-                    onClick={() =>
-                      void run(async () => {
-                        await invoke("revoke_devices");
-                        setInvite(undefined);
-                        setMessage("Acessos revogados.");
-                      })
-                    }
-                  >
-                    Revogar acessos
-                  </button>
                 </>
               ) : (
                 <>
                   <p>
-                    Conecte o outro aparelho à mesma rede e inicie o pareamento.
+                    {reconnecting
+                      ? "Aguardando a reconexão do servidor LAN."
+                      : "Conecte o outro aparelho à mesma rede e inicie o pareamento."}
                   </p>
                   <button
                     className="primary"
-                    disabled={busy || !snapshot?.ready}
+                    disabled={busy || !snapshot?.ready || reconnecting}
                     onClick={() => void run(startPairing)}
                   >
                     Iniciar pareamento
                   </button>
                 </>
               )}
+              {snapshot?.ready && (
+                <details className="pair-alternative">
+                  <summary>
+                    Aparelhos pareados ({snapshot.devices.length})
+                  </summary>
+                  {snapshot.devices.length ? (
+                    <>
+                      <ul className="paired-devices">
+                        {snapshot.devices.map((device) => {
+                          const label = `Navegador ${device.id.slice(0, 8)}`;
+                          return (
+                            <li key={device.id}>
+                              <span>
+                                <strong>{label}</strong>
+                                <small>
+                                  Válido até{" "}
+                                  {new Date(
+                                    device.expires_at * 1000,
+                                  ).toLocaleDateString("pt-BR")}
+                                </small>
+                              </span>
+                              <button
+                                className="text-button"
+                                disabled={busy}
+                                aria-label={`Revogar ${label}`}
+                                onClick={() =>
+                                  void run(async () => {
+                                    await invoke("revoke_device", {
+                                      id: device.id,
+                                    });
+                                    setMessage("Acesso do aparelho revogado.");
+                                  })
+                                }
+                              >
+                                Revogar
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      <button
+                        className="text-button"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(async () => {
+                            await invoke("revoke_devices");
+                            setInvite(undefined);
+                            setMessage("Acessos revogados.");
+                          })
+                        }
+                      >
+                        Revogar acessos
+                      </button>
+                    </>
+                  ) : (
+                    <p className="paired-empty">Nenhum navegador pareado.</p>
+                  )}
+                </details>
+              )}
+              <details className="pair-alternative">
+                <summary>Problemas para conectar?</summary>
+                <p className="paired-empty">
+                  Confira se os aparelhos estão na mesma rede e abra o endereço
+                  exibido no PC. No Firewall do Windows, permita o SkipSharer
+                  nas redes privadas.
+                </p>
+              </details>
             </section>
             {!settings && address && (
               <section className="connection" aria-labelledby="secret-title">
