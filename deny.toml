@@ -11,6 +11,15 @@ allow = [
     "Zlib",
 ]
 
+# The Tauri dependency graph uses these MPL-2.0 crates. See docs/CI-CD.md.
+exceptions = [
+    { crate = "cssparser", allow = ["MPL-2.0"] },
+    { crate = "cssparser-macros", allow = ["MPL-2.0"] },
+    { crate = "dtoa-short", allow = ["MPL-2.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    { crate = "selectors", allow = ["MPL-2.0"] },
+]
+
 [licenses.private]
 # Skip workspace packages that are not published to a Rust registry.
 ignore = true

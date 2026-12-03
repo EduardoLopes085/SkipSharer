@@ -107,7 +107,8 @@ impl TlsIdentity {
         })
     }
 
-    pub(crate) fn accepts_ip(&self, ip: IpAddr) -> bool {
+    /// Checks whether the certificate identifies this IP, independently of client trust.
+    pub fn accepts_ip(&self, ip: IpAddr) -> bool {
         ParsedCertificate::try_from(&self.leaf)
             .is_ok_and(|cert| verify_server_name(&cert, &ServerName::IpAddress(ip.into())).is_ok())
     }

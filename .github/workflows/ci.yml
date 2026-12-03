@@ -2,9 +2,11 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, develop]
+    types: [opened, reopened, synchronize, ready_for_review]
   push:
-    branches: [main, develop]
+    branches: ['**']
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '23 11 * * 2'
   workflow_dispatch:

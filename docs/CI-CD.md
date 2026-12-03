@@ -1,6 +1,8 @@
 # Integração e entrega contínuas
 
-**CI** roda quando um PR é aberto ou atualizado para `main` ou `develop` e quando há um push nessas branches. Uma execução semanal também consulta avisos de segurança publicados desde a última mudança. **Entrega** compila o instalador a partir de uma versão marcada e o coloca em um rascunho para revisão.
+**CI** roda após um push em qualquer branch, quando um PR é aberto, reaberto, recebe novos commits ou é marcado como pronto para revisão. Também atende à fila de merge, quando configurada, e consulta avisos de segurança semanalmente. **Entrega** compila o instalador quando uma tag de versão é enviada e o coloca em um rascunho para revisão.
+
+Um commit local entra na CI depois do push. Para bloquear merges até os testes passarem, torne os checks obrigatórios no ruleset da branch **depois de confirmar uma execução bem-sucedida**.
 
 ## Como a CI entra em funcionamento
 
@@ -22,7 +24,7 @@ Antes da primeira versão, configure uma regra para as tags `v*` com criação r
 
 ## Preparar uma versão para Windows
 
-1. Resolva a licença e a política de assinatura em `DECISIONS.md`. Inclua `LICENSE` e gere `THIRD_PARTY_LICENSES.txt` com os avisos das dependências distribuídas. Use `cargo about` para as licenças Rust, conforme S-1004.
+1. Resolva a licença e a política de assinatura em `DECISIONS.md`. Inclua `LICENSE` e gere `THIRD_PARTY_LICENSES.txt` com os avisos das dependências distribuídas. Use `cargo about` para as licenças Rust, conforme S-1004. O `deny.toml` permite MPL-2.0 para crates específicos da árvore do Tauri. Nos avisos da versão, indique onde obter o código-fonte da versão exata dos componentes MPL-2.0 distribuídos. [FAQ da Mozilla sobre distribuição de executáveis](https://www.mozilla.org/en-US/MPL/2.0/FAQ/#q8-i-want-to-distribute-outside-my-organization-executable-programs-or-libraries-that-i-have-compiled-from-someone-elses-unchanged-mpl-licensed-source-code-either-standalone-or-part-of-a-larger-work-what-do-i-have-to-do)
 2. Defina a versão em `src-tauri/tauri.conf.json`, revise os manifests e lockfiles pertinentes, e confira que o commit candidato está em `main` com CI verde.
 3. Crie uma tag anotada que corresponda à versão e envie somente essa tag. O exemplo usa `0.1.0`.
 

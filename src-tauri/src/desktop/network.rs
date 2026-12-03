@@ -8,11 +8,96 @@ use std::{
     time::Duration,
 };
 
-use skipsharer_server::{LanServer, NetworkConfig};
+use serde::Serialize;
+use skipsharer_server::{LanServer, NetworkConfig, TlsIdentity};
 use tauri::{AppHandle, Manager};
-use tokio::sync::Notify;
+use tokio::{net::TcpStream, sync::Notify, time::timeout};
 
 use super::{Desktop, WINDOW, report};
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ListenerStatus {
+    Stopped,
+    Reconnecting,
+    ReachableFromPc,
+    UnreachableFromPc,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CertificateStatus {
+    Http,
+    Invalid,
+    NoAddress,
+    Matches,
+    DoesNotMatch,
+}
+
+#[derive(Serialize)]
+pub(super) struct NetworkDiagnosis {
+    listener: ListenerStatus,
+    origin: Option<String>,
+    configured_port: u16,
+    active_port: Option<u16>,
+    certificate: CertificateStatus,
+    checked_ip: Option<IpAddr>,
+    suggested_ip: Option<IpAddr>,
+}
+
+#[tauri::command]
+pub(super) async fn diagnose_connection(app: AppHandle) -> Result<NetworkDiagnosis, String> {
+    let desktop = app.state::<Desktop>();
+    let local = desktop.local()?;
+    let config = local.network.config()?;
+    let tls = local.https.identity();
+    let automatic = local.network.is_automatic();
+    let server = desktop
+        .server()?
+        .as_ref()
+        .filter(|server| server.is_running())
+        .map(|server| (server.address(), server.origin()));
+    let suggested_ip = suggest().await.ok().flatten();
+    let checked_ip = server
+        .as_ref()
+        .map(|(address, _)| address.ip())
+        .or(config.ip)
+        .or(suggested_ip);
+    let listener = match &server {
+        Some((address, _)) if probe(*address).await => ListenerStatus::ReachableFromPc,
+        Some(_) => ListenerStatus::UnreachableFromPc,
+        None if automatic => ListenerStatus::Reconnecting,
+        None => ListenerStatus::Stopped,
+    };
+    Ok(NetworkDiagnosis {
+        listener,
+        configured_port: config.port.get(),
+        active_port: server.as_ref().map(|(address, _)| address.port()),
+        origin: server.map(|(_, origin)| origin),
+        certificate: certificate_status(tls.as_ref().map(Option::as_ref), checked_ip),
+        checked_ip,
+        suggested_ip,
+    })
+}
+
+async fn probe(address: SocketAddr) -> bool {
+    timeout(Duration::from_secs(2), TcpStream::connect(address))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+fn certificate_status(
+    tls: Result<Option<&TlsIdentity>, &String>,
+    ip: Option<IpAddr>,
+) -> CertificateStatus {
+    match (tls, ip) {
+        (Err(_), _) => CertificateStatus::Invalid,
+        (Ok(None), _) => CertificateStatus::Http,
+        (Ok(Some(_)), None) => CertificateStatus::NoAddress,
+        (Ok(Some(tls)), Some(ip)) if tls.accepts_ip(ip) => CertificateStatus::Matches,
+        (Ok(Some(_)), Some(_)) => CertificateStatus::DoesNotMatch,
+    }
+}
 
 pub(super) struct NetworkState {
     path: PathBuf,
@@ -136,4 +221,20 @@ async fn reconcile(desktop: &Desktop) -> bool {
         }
     }
     current.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reachability_check_can_distinguish_a_listener_from_a_closed_port()
+    -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        assert!(probe(address).await);
+        drop(listener);
+        assert!(!probe(address).await);
+        Ok(())
+    }
 }
